@@ -38,12 +38,12 @@ if DATABASE_URL:
             drivername="postgresql+psycopg2"
         ).render_as_string(hide_password=False)
 
-app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URL or (
-    "postgresql+psycopg2://servitech_db_user:"
-    "79U6KaAxlHdUfOeEt1iVDc65KXFLPie2"
-    "@dpg-d1ckf9ur433s73fti9p0-a.oregon-postgres.render.com"
-    "/servitech_db?sslmode=require"
-)
+if not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL environment variable is not set. "
+        "Add it in Render: Dashboard > this service > Environment."
+    )
+app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URL
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 # Email configuration
