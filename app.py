@@ -8,6 +8,7 @@
 
 from datetime import datetime
 import base64
+import copy
 import csv
 import hmac
 import io
@@ -245,6 +246,15 @@ def parse_quantity(raw):
 
 CSV_FIELDS = ["Product Code", "Description", "Category", "Make", "Manufacturer", "image"]
 PART_KEYS = ["product_code", "description", "category", "make", "manufacturer", "image"]
+# Header names accepted for each field; the first is used if the column has to be added.
+FIELD_COLUMNS = {
+    "product_code": ("Product Code", "product_code"),
+    "description": ("Description", "description"),
+    "category": ("Category", "category"),
+    "make": ("Make", "make"),
+    "manufacturer": ("Manufacturer", "manufacturer"),
+    "image": ("image", "Image"),
+}
 EDITABLE_FIELDS = ("description", "category", "make", "manufacturer", "image")
 MAX_CODE_LENGTH = 64           # the portal stores part numbers in a 64-character column
 MAX_FIELD_LENGTH = 256
@@ -335,58 +345,82 @@ def load_catalogue_text():
     return fetch_csv_from_github()
 
 
-def parse_csv_content(csv_content, strict=False):
-    """Catalogue rows as dicts. With strict=True problems raise CatalogueError
-    instead of being skipped; used before writing the file back."""
+def column_map(header):
+    """Which column of the file holds each field this app edits."""
+    mapping = {}
+    for key, names in FIELD_COLUMNS.items():
+        for name in names:
+            if name in header:
+                mapping[key] = name
+                break
+    return mapping
+
+
+def parse_catalogue(csv_content, strict=False):
+    """The file's columns, and its rows as dicts.
+
+    Columns this app does not show (such as the portal's Colour and Installs)
+    are kept in each row's "extra", so saving writes them back unchanged.
+    With strict=True problems raise CatalogueError instead of being skipped;
+    used before writing the file back.
+    """
     if not csv_content:
         if strict:
             raise CatalogueError("The catalogue file on GitHub is empty.")
-        return []
-    csv_content = csv_content.lstrip("﻿")
+        return list(CSV_FIELDS), []
+    csv_content = csv_content.lstrip("\ufeff")
     try:
         reader = csv.DictReader(io.StringIO(csv_content))
-        header = reader.fieldnames or []
-        if strict and "Product Code" not in header and "product_code" not in header:
+        header = list(reader.fieldnames or [])
+        mapping = column_map(header)
+        if strict and "product_code" not in mapping:
             raise CatalogueError("The catalogue file on GitHub has no 'Product Code' column.")
+        repeated = sorted({name for name in header if name and header.count(name) > 1})
+        if strict and repeated:
+            raise CatalogueError(
+                f"The catalogue file on GitHub has more than one column called '{repeated[0]}', "
+                "so nothing was changed."
+            )
+        known = set(mapping.values())
+        extra_columns = [name for name in header if name not in known]
         parts = []
         for row in reader:
-            def get(*names):
-                for name in names:
-                    value = row.get(name)
-                    if value is not None:
-                        return value.strip()
-                return ""
-
-            part = {
-                "product_code": get("Product Code", "product_code"),
-                "description": get("Description", "description"),
-                "category": get("Category", "category"),
-                "make": get("Make", "make"),
-                "manufacturer": get("Manufacturer", "manufacturer"),
-                "image": get("image", "Image"),
-            }
+            part = {key: (row.get(mapping[key]) or "").strip() if key in mapping else ""
+                    for key in PART_KEYS}
+            part["extra"] = {name: row.get(name) or "" for name in extra_columns}
             if part["product_code"]:
                 parts.append(part)
     except csv.Error as exc:
         if strict:
             raise CatalogueError(f"The catalogue file on GitHub could not be read: {exc}")
         app.logger.warning("Error parsing the catalogue: %s", exc)
-        return []
+        return list(CSV_FIELDS), []
     if strict:
         data_lines = sum(1 for line in csv_content.splitlines()[1:] if line.strip())
         if len(parts) < data_lines * 0.9:
             raise CatalogueError(
                 "The catalogue file on GitHub could not be read cleanly, so nothing was changed."
             )
-    return parts
+    columns = header + [FIELD_COLUMNS[key][0] for key in PART_KEYS if key not in mapping]
+    return columns, parts
 
 
-def serialise_catalogue(parts):
+def parse_csv_content(csv_content, strict=False):
+    """Catalogue rows as dicts (see parse_catalogue)."""
+    return parse_catalogue(csv_content, strict)[1]
+
+
+def serialise_catalogue(parts, columns=None):
+    """CSV text with the file's own columns, so none are lost when saving."""
+    columns = list(columns or CSV_FIELDS)
+    field_for = {name: key for key, name in column_map(columns).items()}
     output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=CSV_FIELDS, lineterminator="\r\n")
-    writer.writeheader()
+    writer = csv.writer(output, lineterminator="\r\n")
+    writer.writerow(columns)
     for part in parts:
-        writer.writerow({field: part.get(key, "") for field, key in zip(CSV_FIELDS, PART_KEYS)})
+        extra = part.get("extra") or {}
+        writer.writerow([part.get(field_for[name], "") if name in field_for else extra.get(name, "")
+                         for name in columns])
     return output.getvalue()
 
 
@@ -424,10 +458,10 @@ def change_catalogue(apply_change, commit_message, attempts=3):
         if content is None:
             return False, "Could not load the catalogue from GitHub. Nothing was saved, please try again.", 502
         try:
-            parts = parse_csv_content(content, strict=True)
+            columns, parts = parse_catalogue(content, strict=True)
         except CatalogueError as exc:
             return False, str(exc), 500
-        before = [dict(part) for part in parts]
+        before = copy.deepcopy(parts)
         try:
             apply_change(parts)
         except CatalogueChangeRefused as exc:
@@ -439,7 +473,7 @@ def change_catalogue(apply_change, commit_message, attempts=3):
             return True, "No changes to save.", 200
         if not parts or len(parts) < len(before) - 1:
             return False, "Refusing to save: the catalogue would lose parts unexpectedly.", 500
-        put_status, put_message = put_catalogue(serialise_catalogue(parts), sha, commit_message)
+        put_status, put_message = put_catalogue(serialise_catalogue(parts, columns), sha, commit_message)
         if put_status in (200, 201):
             return True, "Saved.", 200
         if put_status != 409:

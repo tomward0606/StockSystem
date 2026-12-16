@@ -567,6 +567,68 @@ def test_parser_handles_bom_and_cp1252():
     assert stock_app.decode_csv_bytes("caf\xe9".encode("cp1252")) == "café"
 
 
+def with_colour_columns():
+    """SAMPLE_ROWS plus the Colour and Installs columns the ordering portal reads."""
+    colours = ["Green", "Yellow", "Red", "Purple", "Green", "", "Red"]
+    rows = [SAMPLE_ROWS[0] + ["Colour", "Installs"]]
+    for row, colour in zip(SAMPLE_ROWS[1:], colours):
+        rows.append(row + [colour, "Yes" if colour == "Red" else ""])
+    return rows_to_csv(rows)
+
+
+def test_saving_keeps_columns_the_stock_system_does_not_show(client, github):
+    # Writing back only six columns wiped Colour and Installs on 27 Feb and 20 Apr 2026.
+    github.external_commit(with_colour_columns())
+    before = github.content
+
+    response = put_field(client, "01-SER-SGMC", "make", "Parts Ltd", "Parts")
+    assert response.status_code == 200
+    changed = [(a, b) for a, b in zip(before.split("\r\n"), github.content.split("\r\n")) if a != b]
+    assert changed == [(
+        "01-SER-SGMC,Glass Mixing Coils,Phoenix,Parts,Cambridge Glassblowing,01-SER-SGMC.png,Green,",
+        "01-SER-SGMC,Glass Mixing Coils,Phoenix,Parts Ltd,Cambridge Glassblowing,01-SER-SGMC.png,Green,",
+    )]
+
+    response = put_field(client, "2KE/GXE/000", "make", "Watersam UK", "Watersam", occurrence=1)
+    assert response.status_code == 200
+    assert [r[3:] for r in csv_rows(github.content) if r[0] == "2KE/GXE/000"] == [
+        ["Genie", "GX Environmental", "", "Yellow", ""],
+        ["Watersam UK", "GX Environmental", "", "Red", "Yes"],
+    ]
+
+    client.post("/admin/catalogue/part", data={"product_code": "2KE/ABC/001", "description": "New part"})
+    rows = csv_rows(github.content)
+    assert rows[0] == SAMPLE_ROWS[0] + ["Colour", "Installs"]
+    assert next(r for r in rows if r[0] == "2KE/ABC/001")[6:] == ["", ""]
+
+    response = client.delete("/admin/catalogue/part/TEST PART 2", json={
+        "product_code": "TEST PART 2", "occurrence": 0, "description": "Test, with comma"})
+    assert response.status_code == 200
+    rows = csv_rows(github.content)
+    expected = [(r[0], r[6], r[7]) for r in csv_rows(before)[1:] if r[0] != "TEST PART 2"]
+    assert [(r[0], r[6], r[7]) for r in rows[1:] if r[0] != "2KE/ABC/001"] == expected
+    assert all(len(r) == 8 for r in rows)
+
+
+def test_a_file_with_a_repeated_column_is_not_rewritten(client, github):
+    rows = [SAMPLE_ROWS[0] + ["Colour", "Colour"]] + [row + ["Green", "Red"] for row in SAMPLE_ROWS[1:]]
+    github.external_commit(rows_to_csv(rows))
+    response = put_field(client, "01-SER-SGMC", "make", "Parts Ltd", "Parts")
+    assert response.status_code == 500
+    assert "more than one column called 'Colour'" in response.get_json()["message"]
+    assert len(github.commits) == 1          # only the file set up above
+
+
+def test_catalogue_round_trip_keeps_every_column_in_order():
+    text = rows_to_csv([
+        ["Product Code", "Colour", "Description", "Category", "Make", "Manufacturer", "image", "Installs", "Notes"],
+        ["A1", "Green", "Thing, with comma", "Cat", "", "", "a1.png", "Yes", 'Said "hi"'],
+        ["B2", "", "Other", "", "", "", "", "", ""],
+    ])
+    columns, parts = stock_app.parse_catalogue(text, strict=True)
+    assert stock_app.serialise_catalogue(parts, columns) == text
+
+
 def test_debug_routes_are_gone(client):
     assert client.get("/admin/catalogue/debug_test").status_code == 404
     assert client.get("/admin/catalogue/test_edit").status_code == 404
