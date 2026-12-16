@@ -1,0 +1,13 @@
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% if messages %}
+  <div class="flash-stack">
+    {% for category, message in messages %}
+    {% set level = {'error': 'danger', 'message': 'info'}.get(category, category) %}
+    <div class="alert alert-{{ level }} d-flex align-items-start justify-content-between gap-3" role="{{ 'alert' if level in ('danger', 'warning') else 'status' }}">
+      <div>{{ message }}</div>
+      <button type="button" class="btn-close" aria-label="Close" onclick="this.parentElement.remove()"></button>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+{% endwith %}

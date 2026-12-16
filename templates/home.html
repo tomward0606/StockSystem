@@ -1,247 +1,61 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Servitech Stock System</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet" />
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" rel="stylesheet" />
-  <style>
-    :root{
-      --bg-light: #f8f9fa;
-      --bg-white: #ffffff;
-      --border-light: #e5e7eb;
-      --text-primary: #1f2937;
-      --text-muted: #6b7280;
-      --card-shadow: 0 8px 25px rgba(0,0,0,0.08);
-      --hover-shadow: 0 12px 35px rgba(0,0,0,0.12);
-    }
-    
-    body{
-      min-height: 100vh;
-      background-color: var(--bg-light);
-      color: var(--text-primary);
-    }
-    
-    .wrap { 
-      max-width: 1100px; 
-    }
+{% extends "base.html" %}
+{% block page_title %}Servitech Stock System{% endblock %}
+{% block page_subtitle %}<p class="page-subtitle">Review outstanding requests, dispatch history, and manage your complete parts catalogue.</p>{% endblock %}
 
-    .shell {
-      background: var(--bg-white);
-      border: 1px solid var(--border-light);
-      border-radius: 18px;
-      box-shadow: var(--card-shadow);
-      padding: 24px;
-    }
+{% block content %}
+<div class="section-title">Admin Dashboard</div>
 
-    .hero {
-      border: 1px solid #e2e8f0;
-      border-radius: 14px;
-      padding: 16px 18px;
-      background: #f8fafc;
-      margin-bottom: 16px;
-    }
-    
-    .hero-logo { 
-      height: 42px; 
-      width: auto; 
-      display: block; 
-      border-radius: 8px; 
-    }
-    
-    .hero h2 { 
-      margin: 0 0 4px 0; 
-      font-weight: 700; 
-      color: var(--text-primary);
-    }
-    
-    .hero p { 
-      margin: 0; 
-      color: var(--text-muted); 
-    }
-
-    .tile {
-      height: 100%;
-      background: var(--bg-white);
-      border: 1px solid var(--border-light);
-      border-radius: 16px;
-      padding: 20px;
-      transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
-      box-shadow: var(--card-shadow);
-    }
-    
-    .tile:hover {
-      transform: translateY(-2px);
-      box-shadow: var(--hover-shadow);
-      border-color: #cbd5e1;
-    }
-    
-    .tile h5 { 
-      margin: 0; 
-      color: var(--text-primary);
-      font-weight: 600;
-    }
-    
-    .tile p { 
-      margin: 8px 0 16px; 
-      color: var(--text-muted); 
-      font-size: 0.95rem;
-    }
-    
-    .tile a.btn {
-      border-radius: 10px;
-      font-weight: 600;
-      padding: 10px 16px;
-      width: 100%;
-    }
-    
-    .btn-primary {
-      background-color: #3b82f6;
-      border-color: #3b82f6;
-    }
-    
-    .btn-primary:hover {
-      background-color: #2563eb;
-      border-color: #2563eb;
-    }
-
-    .section-title {
-      margin: 24px 0 16px;
-      color: var(--text-muted);
-      font-weight: 600;
-      letter-spacing: 0.5px;
-      font-size: 0.875rem;
-      text-transform: uppercase;
-    }
-
-    .icon-circle {
-      width: 48px;
-      height: 48px;
-      border-radius: 12px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 1.5rem;
-      margin-bottom: 12px;
-    }
-
-    .icon-orders { background-color: #dbeafe; color: #1d4ed8; }
-    .icon-dispatch { background-color: #d1fae5; color: #059669; }
-    .icon-catalogue { background-color: #fde68a; color: #d97706; }
-
-    @media (max-width: 576px){
-      .shell { 
-        padding: 16px; 
-        margin: 8px;
-      }
-      .hero { 
-        padding: 12px 14px; 
-      }
-      .hero-logo { 
-        height: 36px; 
-      }
-      .tile {
-        padding: 16px;
-      }
-    }
-  </style>
-</head>
-<body class="py-4">
-  <div class="container wrap">
-    <div class="shell">
-
-      <!-- Hero -->
-      <div class="hero">
-        <div class="d-flex align-items-center gap-3">
-          <img
-            src="{{ url_for('static', filename='logo.png') }}"
-            alt="Servitech International logo"
-            class="hero-logo"
-          />
-          <div>
-            <h2 class="h3">Servitech Stock System</h2>
-            <p>Review outstanding requests, dispatch history, and manage your complete parts catalogue.</p>
-          </div>
-        </div>
-      </div>
-
-      <div class="section-title">Admin Dashboard</div>
-
-      <!-- Action Tiles -->
-      <div class="row g-4">
-        
-        <!-- Outstanding Orders -->
-        <div class="col-12 col-md-6 col-lg-4">
-          <div class="tile">
-            <div class="icon-circle icon-orders">
-              <i class="bi bi-clipboard-data"></i>
-            </div>
-            <h5>Outstanding Orders</h5>
-            <p>View all engineers with pending part requests and manage their orders.</p>
-            <a href="{{ url_for('parts_orders_list') }}" class="btn btn-primary">
-              <i class="bi bi-arrow-right me-1"></i> View Orders
-            </a>
-          </div>
-        </div>
-
-        <!-- Dispatch History -->
-        <div class="col-12 col-md-6 col-lg-4">
-          <div class="tile">
-            <div class="icon-circle icon-dispatch">
-              <i class="bi bi-truck"></i>
-            </div>
-            <h5>Dispatch History</h5>
-            <p>Review all completed dispatches and generate dispatch notes for printing.</p>
-            <a href="{{ url_for('dispatched_orders') }}" class="btn btn-primary">
-              <i class="bi bi-arrow-right me-1"></i> View History
-            </a>
-          </div>
-        </div>
-
-        <!-- Catalogue Manager -->
-        <div class="col-12 col-md-6 col-lg-4">
-          <div class="tile">
-            <div class="icon-circle icon-catalogue">
-              <i class="bi bi-grid-3x3-gap"></i>
-            </div>
-            <h5>Catalogue Manager</h5>
-            <p>Edit parts directly into the Parts CSV. Add, update, delete parts.</p>
-            <a href="{{ url_for('catalogue_manager') }}" class="btn btn-primary">
-              <i class="bi bi-arrow-right me-1"></i> Manage Catalogue
-            </a>
-          </div>
-        </div>
-
-      </div>
-
-      <!-- Quick Stats -->
-      <div class="row mt-5">
-        <div class="col-12">
-          <div class="alert alert-light border">
-            <div class="row text-center">
-              <div class="col-md-3">
-                <h6 class="text-muted mb-1">System Status</h6>
-                <span class="badge bg-success">Online</span>
-              </div>
-              <div class="col-md-3">
-                <h6 class="text-muted mb-1">Database</h6>
-                <span class="badge bg-success">Connected</span>
-              </div>
-              <div class="col-md-3">
-                <h6 class="text-muted mb-1">Email Service</h6>
-                <span class="badge bg-success">Active</span>
-              </div>
-              <div class="col-md-3">
-                <h6 class="text-muted mb-1">GitHub CSV</h6>
-                <span class="badge bg-info">Ready</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
+<div class="row g-4">
+  <div class="col-12 col-md-6 col-lg-4">
+    <div class="tile">
+      <div class="icon-circle icon-orders"><i class="bi bi-clipboard-data"></i></div>
+      <h2 class="tile-title">Outstanding Orders</h2>
+      <p>View all engineers with pending part requests and manage their orders.</p>
+      <a href="{{ url_for('parts_orders_list') }}" class="btn btn-primary">
+        <i class="bi bi-arrow-right me-1"></i> View Orders
+      </a>
     </div>
   </div>
-</body>
-</html>
+
+  <div class="col-12 col-md-6 col-lg-4">
+    <div class="tile">
+      <div class="icon-circle icon-dispatch"><i class="bi bi-truck"></i></div>
+      <h2 class="tile-title">Dispatch History</h2>
+      <p>Review all completed dispatches and generate dispatch notes for printing.</p>
+      <a href="{{ url_for('dispatched_orders') }}" class="btn btn-primary">
+        <i class="bi bi-arrow-right me-1"></i> View History
+      </a>
+    </div>
+  </div>
+
+  <div class="col-12 col-md-6 col-lg-4">
+    <div class="tile">
+      <div class="icon-circle icon-catalogue"><i class="bi bi-grid-3x3-gap"></i></div>
+      <h2 class="tile-title">Catalogue Manager</h2>
+      <p>Edit parts directly into the Parts CSV. Add, update, delete parts.</p>
+      <a href="{{ url_for('catalogue_manager') }}" class="btn btn-primary">
+        <i class="bi bi-arrow-right me-1"></i> Manage Catalogue
+      </a>
+    </div>
+  </div>
+</div>
+
+<div class="status-strip">
+  <div class="status-item">
+    <span class="status-label">System Status</span>
+    <span class="badge text-bg-success">Online</span>
+  </div>
+  <div class="status-item">
+    <span class="status-label">Database</span>
+    {% if db_ok %}<span class="badge text-bg-success">Connected</span>{% else %}<span class="badge text-bg-danger">Not reachable</span>{% endif %}
+  </div>
+  <div class="status-item">
+    <span class="status-label">Email Service</span>
+    {% if mail_ok %}<span class="badge text-bg-success">Configured</span>{% else %}<span class="badge text-bg-warning">Not set up</span>{% endif %}
+  </div>
+  <div class="status-item">
+    <span class="status-label">GitHub CSV</span>
+    {% if github_ok %}<span class="badge text-bg-success">Ready</span>{% else %}<span class="badge text-bg-warning">Read only</span>{% endif %}
+  </div>
+</div>
+{% endblock %}

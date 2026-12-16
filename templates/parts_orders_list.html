@@ -1,67 +1,58 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <title>Outstanding Parts Summary</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet" />
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-</head>
-<body class="p-4">
-  <div class="container bg-white p-4 shadow rounded">
-    <div class="header-bar d-flex justify-content-between align-items-center mb-3">
-      <h2 class="mb-0">Outstanding Parts Summary</h2>
-      <a href="{{ url_for('dispatched_orders') }}" class="btn btn-outline-dark btn-dispatch-history">
-        View Dispatch History
-      </a>
-    </div>
+{% extends "base.html" %}
+{% block title %}Outstanding Parts Summary{% endblock %}
+{% block page_title %}Outstanding Parts Summary{% endblock %}
+{% block page_subtitle %}<p class="page-subtitle">Engineers with part requests still to send.</p>{% endblock %}
+{% block actions %}
+  <a href="{{ url_for('dispatched_orders') }}" class="btn btn-outline-secondary btn-sm"><i class="bi bi-truck me-1"></i>View Dispatch History</a>
+  <a href="{{ url_for('home') }}" class="btn btn-outline-secondary btn-sm"><i class="bi bi-house me-1"></i>Home</a>
+{% endblock %}
 
-    <!-- Outstanding section -->
-    <h5 class="mb-3">Outstanding Items</h5>
-    <table class="table table-hover table-bordered align-middle mb-5">
-      <thead class="table-light">
-        <tr>
-          <th scope="col">Engineer Email</th>
-          <th scope="col" class="text-end">Total Outstanding Qty</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for email, total in data if total > 0 %}
-        <tr>
-          <td><a href="{{ url_for('parts_order_detail', email=email) }}" class="fw-semibold text-primary">{{ email }}</a></td>
-          <td class="text-end">{{ total }}</td>
-        </tr>
-        {% else %}
-        <tr>
-          <td colspan="2" class="text-center text-muted">No outstanding parts found.</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+{% block content %}
+<h2 class="section-heading">Outstanding Items <span class="count-pill">{{ outstanding|length }}</span></h2>
+<div class="table-responsive table-card mb-4">
+  <table class="table table-hover align-middle">
+    <thead>
+      <tr>
+        <th scope="col">Engineer Email</th>
+        <th scope="col" class="text-end">Total Outstanding Qty</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in outstanding %}
+      <tr>
+        <td><a href="{{ url_for('parts_order_detail', email=row.email) }}" class="fw-semibold">{{ row.email }}</a></td>
+        <td class="text-end num">{{ row.outstanding_total }}</td>
+      </tr>
+      {% else %}
+      <tr>
+        <td colspan="2" class="text-center text-muted py-4">No outstanding parts found.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 
-    <!-- No outstanding section -->
-    <h5 class="mb-3">No Outstanding Items</h5>
-    <table class="table table-hover table-bordered align-middle">
-      <thead class="table-light">
-        <tr>
-          <th scope="col">Engineer Email</th>
-          <th scope="col" class="text-end">Total Outstanding Qty</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for email, total in data if total == 0 %}
-        <tr>
-          <td><a href="{{ url_for('parts_order_detail', email=email) }}" class="fw-semibold text-secondary">{{ email }}</a></td>
-          <td class="text-end text-muted">0</td>
-        </tr>
-        {% else %}
-        <tr>
-          <td colspan="2" class="text-center text-muted">All engineers have outstanding parts.</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-
-  </div>
-</body>
-</html>
+<h2 class="section-heading">No Outstanding Items <span class="count-pill">{{ clear|length }}</span></h2>
+<div class="table-responsive table-card">
+  <table class="table table-hover align-middle">
+    <thead>
+      <tr>
+        <th scope="col">Engineer Email</th>
+        <th scope="col" class="text-end">Total Outstanding Qty</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in clear %}
+      <tr>
+        <td><a href="{{ url_for('parts_order_detail', email=row.email) }}" class="text-secondary">{{ row.email }}</a></td>
+        <td class="text-end text-muted num">0</td>
+      </tr>
+      {% else %}
+      <tr>
+        <td colspan="2" class="text-center text-muted py-4">All engineers have outstanding parts.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

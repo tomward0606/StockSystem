@@ -1,85 +1,80 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <title>Dispatched Orders</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet" />
-  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
-  <script>
-    function printDispatchNote(dispatchId) {
-      // Create a new window with only the specific dispatch note
-      const dispatchElement = document.getElementById('dispatch-' + dispatchId);
-      if (!dispatchElement) return;
-      
-      const printWindow = window.open('', '_blank');
-      printWindow.document.write(`
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <title>Dispatch Note</title>
-          <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-          <style>
-            @media print {
-              .no-print { display: none; }
-              body { font-size: 12px; }
-            }
-          </style>
-        </head>
-        <body class="p-3">
-          ${dispatchElement.innerHTML}
-        </body>
-        </html>
-      `);
-      printWindow.document.close();
-      printWindow.print();
-    }
-  </script>
-</head>
-<body class="p-4">
-  <div class="container bg-white p-4 shadow rounded">
-    <div class="header-bar">
-      <h2 class="mb-0">Dispatch History</h2>
-      <a href="{{ url_for('parts_orders_list') }}" class="btn btn-outline-dark btn-dispatch-history">
-        Back to Outstanding Summary
-      </a>
-    </div>
+{% extends "base.html" %}
+{% block title %}Dispatch History{% endblock %}
+{% block page_title %}Dispatch History{% endblock %}
+{% block page_subtitle %}<p class="page-subtitle">{% if engineer %}Dispatches for {{ engineer }}{% else %}All dispatches, newest first{% endif %}</p>{% endblock %}
+{% block actions %}
+  <a href="{{ url_for('parts_orders_list') }}" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left me-1"></i>Back to Outstanding Summary</a>
+  <a href="{{ url_for('home') }}" class="btn btn-outline-secondary btn-sm"><i class="bi bi-house me-1"></i>Home</a>
+{% endblock %}
 
-    {% for dispatch in dispatches %}
-    <div id="dispatch-{{ dispatch.id }}" class="dispatch-group mt-4 border rounded p-3">
-      <div class="d-flex justify-content-between align-items-start mb-2">
-        <div>
-          <h5 class="mb-1">Dispatch Date: {{ dispatch.date.strftime('%Y-%m-%d %H:%M') }}</h5>
-          <p class="mb-1"><strong>Engineer:</strong> {{ dispatch.engineer_email }}</p>
-          <p class="mb-1"><strong>Picked by:</strong> {{ dispatch.picker_name or 'Unknown' }}</p>
-        </div>
-        <button onclick="printDispatchNote({{ dispatch.id }})" class="btn btn-outline-secondary no-print">
-          Print This Dispatch Note
-        </button>
-      </div>
-
-      <table class="table table-hover table-bordered align-middle">
-        <thead class="table-light">
-          <tr>
-            <th>Part Number</th>
-            <th>Description</th>
-            <th>Quantity Sent</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for item in dispatch.items %}
-          <tr>
-            <td>{{ item.part_number }}</td>
-            <td>{{ item.description or '' }}</td>
-            <td>{{ item.quantity_sent }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
+{% block content %}
+<form method="get" action="{{ url_for('dispatched_orders') }}" class="filter-bar">
+  <div class="row g-2 align-items-end">
+    <div class="col-sm-7 col-md-5">
+      <label for="engineer" class="form-label small mb-1">Engineer email</label>
+      <input type="text" id="engineer" name="engineer" class="form-control form-control-sm" value="{{ engineer }}"
+             placeholder="e.g. name@servitech.co.uk" inputmode="email" autocomplete="off">
     </div>
-    {% else %}
-    <p class="text-muted">No dispatches have been made yet.</p>
-    {% endfor %}
+    <div class="col-auto">
+      <button type="submit" class="btn btn-outline-primary btn-sm"><i class="bi bi-search me-1"></i>Filter</button>
+      {% if engineer %}<a href="{{ url_for('dispatched_orders') }}" class="btn btn-outline-secondary btn-sm ms-1">Show all</a>{% endif %}
+    </div>
+    <div class="col-sm text-sm-end small text-muted">{{ total }} dispatch{{ '' if total == 1 else 'es' }}</div>
   </div>
-</body>
-</html>
+</form>
+
+{% for dispatch in dispatches %}
+<div class="dispatch-card">
+  <div class="dispatch-card-head">
+    <div>
+      <div class="fw-semibold">Dispatch Date: {{ dispatch.date.strftime('%Y-%m-%d %H:%M') if dispatch.date else '' }}</div>
+      <div class="dispatch-meta">
+        <strong>Engineer:</strong> <a href="{{ url_for('parts_order_detail', email=dispatch.engineer_email) }}">{{ dispatch.engineer_email }}</a>
+        <span class="mx-1">&middot;</span>
+        <strong>Picked by:</strong> {{ dispatch.picker_name or 'Unknown' }}
+      </div>
+    </div>
+    <a href="{{ url_for('view_dispatch_note', dispatch_id=dispatch.id, print=1) }}" target="_blank" rel="noopener"
+       class="btn btn-outline-secondary btn-sm"><i class="bi bi-printer me-1"></i>Print This Dispatch Note</a>
+  </div>
+  <div class="table-responsive table-card">
+    <table class="table table-sm align-middle">
+      <thead>
+        <tr>
+          <th>Part Number</th>
+          <th>Description</th>
+          <th class="text-end">Quantity Sent</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in dispatch.items %}
+        <tr>
+          <td class="text-nowrap">{{ item.part_number }}</td>
+          <td class="desc-cell">{{ item.description or '' }}</td>
+          <td class="text-end num">{{ item.quantity_sent }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="text-muted">No items recorded on this dispatch.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% else %}
+<p class="text-muted mb-0">{% if engineer %}No dispatches found for {{ engineer }}.{% else %}No dispatches have been made yet.{% endif %}</p>
+{% endfor %}
+
+{% if pages > 1 %}
+<nav aria-label="Dispatch history pages" class="mt-3">
+  <ul class="pagination pagination-sm justify-content-center mb-0">
+    <li class="page-item {% if page <= 1 %}disabled{% endif %}">
+      <a class="page-link" href="{{ url_for('dispatched_orders', engineer=engineer or None, page=page - 1) }}">&laquo; Newer</a>
+    </li>
+    <li class="page-item disabled"><span class="page-link">Page {{ page }} of {{ pages }}</span></li>
+    <li class="page-item {% if page >= pages %}disabled{% endif %}">
+      <a class="page-link" href="{{ url_for('dispatched_orders', engineer=engineer or None, page=page + 1) }}">Older &raquo;</a>
+    </li>
+  </ul>
+</nav>
+{% endif %}
+{% endblock %}
