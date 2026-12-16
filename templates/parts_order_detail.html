@@ -1,275 +1,265 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>Outstanding Parts - {{ email }}</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-  <script>
-    function confirmDispatch() {
-      const picker = document.getElementById('picker_name').value;
-      const custom = document.getElementById('custom_picker_name');
-      if (!picker.trim()) {
-        alert('Please select a picker name.');
-        return false;
-      }
-      if (picker === 'other') {
-        if (!custom.value.trim()) {
-          alert('Please enter a custom picker name.');
-          custom.focus();
-          return false;
-        }
-      }
-      return confirm('Are you sure you want to dispatch these parts?');
-    }
+{% extends "base.html" %}
+{% block title %}Outstanding Parts - {{ email }}{% endblock %}
+{% block page_title %}Outstanding Parts{% endblock %}
+{% block page_subtitle %}<p class="page-subtitle">{{ email }}</p>{% endblock %}
+{% block actions %}
+  <a href="{{ url_for('parts_orders_list') }}" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left me-1"></i>Back to Summary</a>
+  <a href="{{ url_for('home') }}" class="btn btn-outline-secondary btn-sm"><i class="bi bi-house me-1"></i>Home</a>
+{% endblock %}
 
-    function onPickerChange() {
-      const picker = document.getElementById('picker_name');
-      const customWrap = document.getElementById('custom_picker_wrap');
-      if (picker.value === 'other') {
-        customWrap.classList.remove('d-none');
-      } else {
-        customWrap.classList.add('d-none');
-      }
-    }
+{% block content %}
+{% set fs_send = form_state.get('send', {}) %}
+{% set fs_flags = form_state.get('flags', {}) %}
+{% set fs_picker = form_state.get('picker', '') %}
 
-    function printDispatchNote(dispatchId) {
-      const dispatchElement = document.getElementById('dispatch-' + dispatchId);
-      if (!dispatchElement) return;
-      const printWindow = window.open('', '_blank');
-      printWindow.document.write(`
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <title>Dispatch Note</title>
-          <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-          <style>
-            @media print { .no-print { display: none; } body { font-size: 12px; } }
-          </style>
-        </head>
-        <body class="p-3">
-          ${dispatchElement.innerHTML}
-        </body>
-        </html>
-      `);
-      printWindow.document.close();
-      printWindow.print();
-    }
-
-    document.addEventListener('DOMContentLoaded', () => {
-      onPickerChange();
-      document.getElementById('picker_name').addEventListener('change', onPickerChange);
-    });
-  </script>
-</head>
-<body class="p-4">
-  <div class="container bg-white p-4 shadow rounded">
-    <div class="header-bar mb-4 d-flex justify-content-between align-items-center">
-      <h2 class="mb-0">Outstanding Parts for {{ email }}</h2>
-      <a href="{{ url_for('parts_orders_list') }}" class="btn btn-outline-secondary">← Back to Summary</a>
-    </div>
-
-    <!-- Outstanding Parts Form -->
-    <div class="card mb-4">
-      <div class="card-header">
-        <h5 class="mb-0">Outstanding Items</h5>
-      </div>
-      <div class="card-body">
-        <form id="dispatch_form" method="POST" onsubmit="return confirmDispatch();">
-          <table class="table table-hover table-bordered align-middle">
-            <thead class="table-light">
-              <tr>
-                <th>Part Number</th>
-                <th>Description</th>
-                <th>Date Ordered</th>
-                <th>Qty Ordered</th>
-                <th>Qty Sent</th>
-                <th>Qty Remaining</th>
-                <th>Dispatch</th>
-                <th>Back Order</th>
-                <th style="width:1%; white-space:nowrap;">Cancel</th>
-              </tr>
-            </thead>
-            <tbody>
-              {% for item in outstanding_items %}
-              {% set remaining = item.quantity - (item.quantity_sent or 0) %}
-              <tr>
-                <td>{{ item.part_number }}</td>
-                <td>{{ item.description }}</td>
-                <td>{{ item.order.date.strftime('%Y-%m-%d') }}</td>
-                <td>{{ item.quantity }}</td>
-                <td>{{ item.quantity_sent or 0 }}</td>
-                <td>{{ remaining }}</td>
-                <td style="width:140px">
-                  <input type="number"
-                         name="send_{{ item.id }}"
-                         class="form-control dispatch-input"
-                         min="0"
-                         max="{{ remaining }}"
-                         value="0">
-                </td>
-                <td class="text-center" style="width:80px">
-                  <input type="checkbox" name="back_order_{{ item.id }}" {% if item.back_order %}checked{% endif %}>
-                </td>
-                <td class="text-nowrap">
-                  <!-- Standalone cancel submit (does NOT use the dispatch form) -->
-                  <button type="submit"
-                          class="btn btn-sm btn-danger"
-                          form="cancel-{{ item.id }}"
-                          onclick="return confirm('Remove this item from the order?');">
-                    Cancel
-                  </button>
-                </td>
-              </tr>
-              {% endfor %}
-            </tbody>
-          </table>
-
-          <!-- Picker Selection -->
-          <div class="row g-3 mb-3">
-            <div class="col-md-4">
-              <label for="picker_name" class="form-label">Picked by:</label>
-              <select class="form-select" id="picker_name" name="picker_name" required>
-                <option value="">Select picker...</option>
-                <option value="Jayn">Jayn</option>
-                <option value="Dan">Dan</option>
-                <option value="Thomas">Thomas</option>
-                <option value="other">Other…</option>
-              </select>
-            </div>
-            <div class="col-md-4 d-none" id="custom_picker_wrap">
-              <label for="custom_picker_name" class="form-label">Custom picker name:</label>
-              <input type="text" id="custom_picker_name" name="custom_picker_name" class="form-control" placeholder="Enter name">
-            </div>
-          </div>
-
-          <div class="text-end">
-            <button type="submit" class="btn btn-success">Submit Dispatch</button>
-          </div>
-        </form>
-      </div>
-    </div>
-
-    <!-- Still on Back Order (read-only summary) -->
-    <div class="card mb-4">
-      <div class="card-header">
-        <h5 class="mb-0">Still on Back Order</h5>
-      </div>
-      <div class="card-body">
-        {% if back_orders %}
-          <table class="table table-sm table-bordered">
-            <thead class="table-light">
-              <tr>
-                <th>Part Number</th>
-                <th>Description</th>
-                <th>Qty Remaining</th>
-                <th>Order Date</th>
-              </tr>
-            </thead>
-            <tbody>
-              {% for item in back_orders %}
-              {% set remaining = item.quantity - (item.quantity_sent or 0) %}
-              {% if remaining > 0 %}
-              <tr>
-                <td>{{ item.part_number }}</td>
-                <td>{{ item.description }}</td>
-                <td>{{ remaining }}</td>
-                <td>{{ item.order.date.strftime('%Y-%m-%d') }}</td>
-              </tr>
-              {% endif %}
-              {% endfor %}
-            </tbody>
-          </table>
-        {% else %}
-          <p class="text-muted mb-0">No items on back order.</p>
-        {% endif %}
-      </div>
-    </div>
-
-    <!-- Dispatch History for this Engineer -->
-    <div class="card">
-      <div class="card-header">
-        <h5 class="mb-0">Dispatch History for {{ email }}</h5>
-      </div>
-      <div class="card-body">
-        {% if engineer_dispatches %}
-          {% for dispatch in engineer_dispatches %}
-          <div id="dispatch-{{ dispatch.id }}" class="dispatch-note border rounded p-3 mb-3">
-            <div class="d-flex justify-content-between align-items-start mb-2">
-              <div>
-                <h6 class="mb-1">Dispatch Date: {{ dispatch.date.strftime('%Y-%m-%d %H:%M') }}</h6>
-                <p class="mb-1"><strong>Engineer:</strong> {{ dispatch.engineer_email }}</p>
-                <p class="mb-1"><strong>Picked by:</strong> {{ dispatch.picker_name or 'Unknown' }}</p>
-              </div>
-              <button onclick="printDispatchNote({{ dispatch.id }})" class="btn btn-outline-secondary btn-sm no-print">
-                Print This Note
-              </button>
-            </div>
-
-            <!-- Items sent in this dispatch -->
-            <table class="table table-sm table-bordered mb-3">
-              <thead class="table-light">
-                <tr>
-                  <th>Part Number</th>
-                  <th>Description</th>
-                  <th>Quantity Sent</th>
-                </tr>
-              </thead>
-              <tbody>
-                {% for item in dispatch.items %}
-                <tr>
-                  <td>{{ item.part_number }}</td>
-                  <td>{{ item.description or '' }}</td>
-                  <td>{{ item.quantity_sent }}</td>
-                </tr>
-                {% endfor %}
-              </tbody>
-            </table>
-
-            <!-- Back Orders as of now (shown under each dispatch card, included in print) -->
-            <h6 class="mt-3">Back Order Items</h6>
-            {% if back_orders %}
-              <table class="table table-sm table-bordered">
-                <thead class="table-light">
-                  <tr>
-                    <th>Part Number</th>
-                    <th>Description</th>
-                    <th>Qty Remaining</th>
-                    <th>Order Date</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {% for bo in back_orders %}
-                  {% set rem = bo.quantity - (bo.quantity_sent or 0) %}
-                  {% if rem > 0 %}
-                  <tr>
-                    <td>{{ bo.part_number }}</td>
-                    <td>{{ bo.description }}</td>
-                    <td>{{ rem }}</td>
-                    <td>{{ bo.order.date.strftime('%Y-%m-%d') }}</td>
-                  </tr>
-                  {% endif %}
-                  {% endfor %}
-                </tbody>
-              </table>
-            {% else %}
-              <p class="text-muted">No items on back order.</p>
-            {% endif %}
-          </div>
-          {% endfor %}
-        {% else %}
-          <p class="text-muted">No dispatches have been made for this engineer yet.</p>
-        {% endif %}
-      </div>
-    </div>
+<!-- Outstanding items: dispatch form -->
+<section class="panel">
+  <div class="panel-header">
+    <h2 class="panel-title">Outstanding Items</h2>
+    <span class="text-muted small">{{ outstanding_items|length }} line{{ '' if outstanding_items|length == 1 else 's' }}</span>
   </div>
+  <div class="panel-body">
+    {% if outstanding_items %}
+    <form id="dispatch_form" method="POST" action="{{ url_for('parts_order_detail', email=email) }}">
+      <div class="table-responsive table-card mb-3">
+        <table class="table table-hover align-middle">
+          <thead>
+            <tr>
+              <th>Part Number</th>
+              <th>Description</th>
+              <th>Date Ordered</th>
+              <th class="text-end">Qty Ordered</th>
+              <th class="text-end">Qty Sent</th>
+              <th class="text-end">Qty Remaining</th>
+              <th>Dispatch</th>
+              <th class="text-center">Back Order</th>
+              <th class="text-center">Cancel</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for item in outstanding_items %}
+            {% set remaining = item.qty_remaining %}
+            <tr>
+              <td class="text-nowrap fw-semibold">{{ item.part_number }}</td>
+              <td class="desc-cell">{{ item.description }}</td>
+              <td class="text-nowrap">{{ item.order.date.strftime('%Y-%m-%d') if item.order and item.order.date else '' }}</td>
+              <td class="text-end num">{{ item.quantity }}</td>
+              <td class="text-end num">{{ item.quantity_sent or 0 }}</td>
+              <td class="text-end num fw-semibold">{{ remaining }}</td>
+              <td>
+                <input type="number"
+                       name="send_{{ item.id }}"
+                       class="form-control form-control-sm dispatch-input"
+                       min="0"
+                       max="{{ remaining }}"
+                       step="1"
+                       inputmode="numeric"
+                       value="{{ fs_send.get(item.id, 0) }}"
+                       aria-label="Quantity to dispatch for {{ item.part_number }}">
+                <input type="hidden" name="sent_before_{{ item.id }}" value="{{ item.quantity_sent or 0 }}">
+              </td>
+              <td class="text-center">
+                <input type="checkbox" class="form-check-input" name="back_order_{{ item.id }}"
+                       aria-label="Back order {{ item.part_number }}"
+                       {% if (fs_flags[item.id] if item.id in fs_flags else item.back_order) %}checked{% endif %}>
+              </td>
+              <td class="text-center">
+                <!-- Standalone cancel submit (does NOT use the dispatch form) -->
+                <button type="submit"
+                        class="btn btn-sm btn-outline-danger"
+                        form="cancel-{{ item.id }}"
+                        onclick="return confirm('Remove this item from the order?');">
+                  Cancel
+                </button>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
 
-  <!-- Hidden standalone cancel forms (one per line), outside the dispatch form -->
-  {% for item in outstanding_items %}
-  <form id="cancel-{{ item.id }}" method="POST" action="{{ url_for('cancel_order_item', item_id=item.id) }}">
-    <input type="hidden" name="email" value="{{ email }}">
-  </form>
-  {% endfor %}
-</body>
-</html>
+      <div class="row g-3 align-items-end">
+        <div class="col-sm-6 col-md-4">
+          <label for="picker_name" class="form-label">Picked by:</label>
+          <select class="form-select" id="picker_name" name="picker_name" required>
+            <option value="">Select picker&hellip;</option>
+            {% for name in pickers %}
+            <option value="{{ name }}" {% if fs_picker == name %}selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+            <option value="other" {% if fs_picker == 'other' %}selected{% endif %}>Other&hellip;</option>
+          </select>
+        </div>
+        <div class="col-sm-6 col-md-4 {% if fs_picker != 'other' %}d-none{% endif %}" id="custom_picker_wrap">
+          <label for="custom_picker_name" class="form-label">Custom picker name:</label>
+          <input type="text" id="custom_picker_name" name="custom_picker_name" class="form-control"
+                 placeholder="Enter name" maxlength="100" value="{{ form_state.get('custom_picker', '') }}">
+        </div>
+        <div class="col-md text-md-end">
+          <button type="submit" class="btn btn-success" id="dispatchSubmit">
+            <i class="bi bi-box-seam me-1"></i><span>Submit Dispatch</span>
+          </button>
+        </div>
+      </div>
+    </form>
+    {% else %}
+    <p class="text-muted mb-0">Nothing is outstanding for this engineer.</p>
+    {% endif %}
+  </div>
+</section>
+
+<!-- Still on back order (read-only summary) -->
+<section class="panel">
+  <div class="panel-header">
+    <h2 class="panel-title">Still on Back Order</h2>
+  </div>
+  <div class="panel-body">
+    {% if back_orders %}
+    <div class="table-responsive table-card">
+      <table class="table table-sm align-middle">
+        <thead>
+          <tr>
+            <th>Part Number</th>
+            <th>Description</th>
+            <th class="text-end">Qty Remaining</th>
+            <th>Order Date</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in back_orders %}
+          <tr>
+            <td class="text-nowrap fw-semibold">{{ item.part_number }}</td>
+            <td class="desc-cell">{{ item.description }}</td>
+            <td class="text-end num">{{ item.qty_remaining }}</td>
+            <td class="text-nowrap">{{ item.order.date.strftime('%Y-%m-%d') if item.order and item.order.date else '' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="text-muted mb-0">No items on back order.</p>
+    {% endif %}
+  </div>
+</section>
+
+<!-- Dispatch history for this engineer -->
+<section class="panel mb-0">
+  <div class="panel-header">
+    <h2 class="panel-title">Dispatch History</h2>
+    {% if dispatch_total %}
+    <a href="{{ url_for('dispatched_orders', engineer=email) }}" class="small">Open in Dispatch History</a>
+    {% endif %}
+  </div>
+  <div class="panel-body">
+    {% for dispatch in engineer_dispatches %}
+    <div class="dispatch-card">
+      <div class="dispatch-card-head">
+        <div>
+          <div class="fw-semibold">Dispatch Date: {{ dispatch.date.strftime('%Y-%m-%d %H:%M') if dispatch.date else '' }}</div>
+          <div class="dispatch-meta">Picked by: {{ dispatch.picker_name or 'Unknown' }}</div>
+        </div>
+        <a href="{{ url_for('view_dispatch_note', dispatch_id=dispatch.id, print=1) }}" target="_blank" rel="noopener"
+           class="btn btn-outline-secondary btn-sm"><i class="bi bi-printer me-1"></i>Print This Note</a>
+      </div>
+      <div class="table-responsive table-card">
+        <table class="table table-sm align-middle">
+          <thead>
+            <tr>
+              <th>Part Number</th>
+              <th>Description</th>
+              <th class="text-end">Quantity Sent</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for item in dispatch.items %}
+            <tr>
+              <td class="text-nowrap">{{ item.part_number }}</td>
+              <td class="desc-cell">{{ item.description or '' }}</td>
+              <td class="text-end num">{{ item.quantity_sent }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="3" class="text-muted">No items recorded on this dispatch.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% else %}
+    <p class="text-muted mb-0">No dispatches have been made for this engineer yet.</p>
+    {% endfor %}
+
+    {% if dispatch_total > engineer_dispatches|length %}
+    <p class="text-muted small mb-0">
+      Showing the latest {{ engineer_dispatches|length }} of {{ dispatch_total }} dispatches.
+      <a href="{{ url_for('dispatched_orders', engineer=email) }}">See them all</a>.
+    </p>
+    {% endif %}
+  </div>
+</section>
+
+<!-- Hidden standalone cancel forms (one per line), outside the dispatch form -->
+{% for item in outstanding_items %}
+<form id="cancel-{{ item.id }}" method="POST" action="{{ url_for('cancel_order_item', item_id=item.id) }}" class="d-none">
+  <input type="hidden" name="email" value="{{ email }}">
+</form>
+{% endfor %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  'use strict';
+  const form = document.getElementById('dispatch_form');
+  if (!form) return;
+  const picker = document.getElementById('picker_name');
+  const customWrap = document.getElementById('custom_picker_wrap');
+  const custom = document.getElementById('custom_picker_name');
+  const submit = document.getElementById('dispatchSubmit');
+  const submitLabel = submit.querySelector('span');
+
+  function onPickerChange() {
+    customWrap.classList.toggle('d-none', picker.value !== 'other');
+  }
+  picker.addEventListener('change', onPickerChange);
+  onPickerChange();
+
+  // Highlight the lines that will be dispatched.
+  function markRow(input) {
+    const value = Number(input.value);
+    input.closest('tr').classList.toggle('row-selected', Number.isFinite(value) && value > 0);
+  }
+  form.querySelectorAll('.dispatch-input').forEach(function (input) {
+    markRow(input);
+    input.addEventListener('input', function () { markRow(input); });
+  });
+
+  form.addEventListener('submit', function (event) {
+    if (!picker.value.trim()) {
+      event.preventDefault();
+      alert('Please select a picker name.');
+      picker.focus();
+      return;
+    }
+    if (picker.value === 'other' && !custom.value.trim()) {
+      event.preventDefault();
+      alert('Please enter a custom picker name.');
+      custom.focus();
+      return;
+    }
+    if (!confirm('Are you sure you want to dispatch these parts?')) {
+      event.preventDefault();
+      return;
+    }
+    // Stops a double click from submitting twice.
+    submit.disabled = true;
+    submitLabel.textContent = 'Submitting...';
+  });
+
+  // Coming back with the browser's Back button: make the button usable again.
+  window.addEventListener('pageshow', function () {
+    submit.disabled = false;
+    submitLabel.textContent = 'Submit Dispatch';
+  });
+})();
+</script>
+{% endblock %}

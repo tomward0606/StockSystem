@@ -1,33 +1,39 @@
-# ──────────────────────────────────────────────────────────────────────────────
-# Servitech STOCK SYSTEM - Production Version with Debug
-# ──────────────────────────────────────────────────────────────────────────────
+# -----------------------------------------------------------------------------
+# Servitech STOCK SYSTEM
+#
+# Admin app for the parts ordering portal (PartsProjectMain):
+#   - outstanding part requests and dispatches (shared Postgres database)
+#   - the parts catalogue: parts.csv in the PartsProjectMain GitHub repository
+# -----------------------------------------------------------------------------
 
-# ── Core Imports ──────────────────────────────────────────────────────────────
 from datetime import datetime
-import os
-import csv
-import io
 import base64
-import traceback
-from types import SimpleNamespace
+import copy
+import csv
+import hmac
+import io
+import math
+import os
+import time
 
-# ── Flask & Extensions ────────────────────────────────────────────────────────
-from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, Response
-from flask_sqlalchemy import SQLAlchemy
+from flask import (Flask, Response, abort, flash, jsonify, redirect,
+                   render_template, request, session, url_for)
 from flask_mail import Mail, Message
-from sqlalchemy import func
+from flask_sqlalchemy import SQLAlchemy
+from markupsafe import escape
+from sqlalchemy import case, func, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.orm import selectinload
 import requests
-from urllib.parse import unquote
 
 
-# ── App Configuration ─────────────────────────────────────────────────────────
+# -- App configuration ---------------------------------------------------------
 app = Flask(__name__)
 
-# Security: Use environment variables for sensitive data
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-key-change-in-production")
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-# Database configuration - Secure with environment variables
+# Database configuration (DATABASE_URL is set on Render)
 DATABASE_URL = os.environ.get("DATABASE_URL")
 if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
@@ -54,16 +60,24 @@ app.config["MAIL_USERNAME"] = os.environ.get("MAIL_USERNAME", "stocksystemservit
 app.config["MAIL_PASSWORD"] = os.environ.get("MAIL_PASSWORD")
 app.config["MAIL_DEFAULT_SENDER"] = ("Servitech Stock", app.config["MAIL_USERNAME"])
 
-# GitHub configuration
+# GitHub configuration (the catalogue is PartsProjectMain/parts.csv)
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "tomward0606/PartsProjectMain")
 CSV_FILE_PATH = os.environ.get("CSV_FILE_PATH", "parts.csv")
 
-# Initialize extensions
+# Optional sign-in: set STOCK_ADMIN_PASSWORD on Render to require a password.
+# When it is not set the app stays open, as it always has been.
+STOCK_ADMIN_PASSWORD = os.environ.get("STOCK_ADMIN_PASSWORD", "")
+
 db = SQLAlchemy(app)
 mail = Mail(app)
 
-# ── Database Models ───────────────────────────────────────────────────────────
+DETAIL_HISTORY_LIMIT = 25      # dispatches shown on an engineer's page
+DISPATCH_PAGE_SIZE = 50        # dispatches per page on Dispatch History
+PICKERS = ["Jayn", "Dan", "Thomas"]
+
+
+# -- Database models (shared with the ordering portal) --------------------------
 
 class PartsOrder(db.Model):
     __tablename__ = "parts_order"
@@ -72,6 +86,7 @@ class PartsOrder(db.Model):
     date = db.Column(db.DateTime, default=datetime.utcnow)
     status = db.Column(db.String(20), nullable=True)
     items = db.relationship("PartsOrderItem", backref="order", cascade="all, delete-orphan")
+
 
 class PartsOrderItem(db.Model):
     __tablename__ = "parts_order_item"
@@ -90,6 +105,7 @@ class PartsOrderItem(db.Model):
         except Exception:
             return 0
 
+
 class DispatchNote(db.Model):
     __tablename__ = "dispatch_note"
     id = db.Column(db.Integer, primary_key=True)
@@ -97,6 +113,7 @@ class DispatchNote(db.Model):
     date = db.Column(db.DateTime, default=datetime.utcnow)
     picker_name = db.Column(db.String(100), nullable=True)
     items = db.relationship("DispatchItem", backref="dispatch_note", cascade="all, delete-orphan")
+
 
 class DispatchItem(db.Model):
     __tablename__ = "dispatch_item"
@@ -106,6 +123,7 @@ class DispatchItem(db.Model):
     quantity_sent = db.Column(db.Integer)
     description = db.Column(db.String(256))
 
+
 class HiddenPart(db.Model):
     __tablename__ = "hidden_part"
     part_number = db.Column(db.String, primary_key=True)
@@ -113,201 +131,388 @@ class HiddenPart(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     created_by = db.Column(db.String, nullable=True)
 
-# ── Helper Functions ──────────────────────────────────────────────────────────
 
-def get_outstanding_items(engineer_email: str):
-    return (
-        db.session.query(PartsOrderItem)
-        .join(PartsOrder, PartsOrder.id == PartsOrderItem.order_id)
-        .filter(
-            PartsOrder.email == engineer_email,
-            (PartsOrderItem.quantity - func.coalesce(PartsOrderItem.quantity_sent, 0)) > 0
-        )
-        .order_by(PartsOrderItem.id.asc())
-        .all()
-    )
+# -- Sign-in (only active when STOCK_ADMIN_PASSWORD is set) ----------------------
 
-def get_back_orders(engineer_email: str):
-    return (
-        db.session.query(PartsOrderItem)
-        .join(PartsOrder, PartsOrder.id == PartsOrderItem.order_id)
-        .filter(
-            PartsOrder.email == engineer_email,
-            PartsOrderItem.back_order.is_(True),
-            (PartsOrderItem.quantity - func.coalesce(PartsOrderItem.quantity_sent, 0)) > 0
-        )
-        .order_by(PartsOrderItem.id.asc())
-        .all()
-    )
+def login_enabled():
+    return bool(STOCK_ADMIN_PASSWORD)
 
-# ── GitHub CSV Functions (Debug Version) ─────────────────────────────────────
 
-def fetch_csv_from_github():
-    """Fetch CSV content directly from GitHub repository"""
-    github_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/{CSV_FILE_PATH}"
-    try:
-        response = requests.get(github_url, timeout=10)
-        response.raise_for_status()
-        return response.text
-    except requests.RequestException as e:
-        print(f"Error fetching CSV from GitHub: {e}")
+def safe_next_url(value):
+    """Only redirect back into this site after signing in."""
+    value = (value or "").strip()
+    if value.startswith("/") and not value.startswith(("//", "/\\")):
+        return value
+    return url_for("home")
+
+
+@app.before_request
+def require_sign_in():
+    if not login_enabled() or session.get("stock_admin"):
         return None
+    if request.endpoint in (None, "static", "login"):
+        return None
+    if request.is_json or request.method in ("PUT", "DELETE"):
+        return jsonify(success=False, message="Your session has expired. Please sign in again."), 401
+    target = request.full_path if request.query_string else request.path
+    return redirect(url_for("login", next=target))
 
-def parse_csv_content(csv_content):
-    """Parse CSV content into list of part dictionaries"""
-    if not csv_content:
-        return []
-    
+
+@app.context_processor
+def inject_sign_in_state():
+    return {"login_enabled": login_enabled(), "signed_in": bool(session.get("stock_admin"))}
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if not login_enabled():
+        return redirect(url_for("home"))
+    next_url = safe_next_url(request.values.get("next"))
+    if request.method == "POST":
+        password = request.form.get("password", "")
+        if hmac.compare_digest(password.encode("utf-8"), STOCK_ADMIN_PASSWORD.encode("utf-8")):
+            session.clear()
+            session["stock_admin"] = True
+            return redirect(next_url)
+        flash("Incorrect password. Please try again.", "error")
+        return render_template("login.html", next_url=next_url), 401
+    return render_template("login.html", next_url=next_url)
+
+
+@app.route("/logout")
+def logout():
+    session.pop("stock_admin", None)
+    if login_enabled():
+        flash("You have been signed out.", "info")
+        return redirect(url_for("login"))
+    return redirect(url_for("home"))
+
+
+# -- Order helpers ---------------------------------------------------------------
+
+def email_key(value):
+    """Engineer emails are compared without regard to case."""
+    return (value or "").strip().lower()
+
+
+def remaining_expr():
+    """Quantity still to send on an order line (NULLs count as 0)."""
+    return func.coalesce(PartsOrderItem.quantity, 0) - func.coalesce(PartsOrderItem.quantity_sent, 0)
+
+
+def get_outstanding_items(engineer_email, lock=False):
+    query = (
+        db.session.query(PartsOrderItem)
+        .join(PartsOrder, PartsOrder.id == PartsOrderItem.order_id)
+        .filter(
+            func.lower(PartsOrder.email) == email_key(engineer_email),
+            remaining_expr() > 0,
+        )
+        .order_by(PartsOrderItem.id.asc())
+    )
+    if lock:
+        # Two people dispatching the same order at once wait for each other.
+        query = query.with_for_update(of=PartsOrderItem)
+    return query.all()
+
+
+def get_back_orders(engineer_email):
+    return (
+        db.session.query(PartsOrderItem)
+        .join(PartsOrder, PartsOrder.id == PartsOrderItem.order_id)
+        .filter(
+            func.lower(PartsOrder.email) == email_key(engineer_email),
+            PartsOrderItem.back_order.is_(True),
+            remaining_expr() > 0,
+        )
+        .order_by(PartsOrderItem.id.asc())
+        .all()
+    )
+
+
+def parse_quantity(raw):
+    """Blank counts as 0. Returns None for anything that is not a whole number of 0 or more."""
+    raw = (raw or "").strip()
+    if not raw:
+        return 0
     try:
-        reader = csv.DictReader(io.StringIO(csv_content))
-        parts = []
-        for row in reader:
-            part = {
-                'product_code': (row.get('Product Code') or row.get('product_code', '')).strip(),
-                'description': (row.get('Description') or row.get('description', '')).strip(),
-                'category': (row.get('Category') or row.get('category', '')).strip(),
-                'make': (row.get('Make') or row.get('make', '')).strip(),
-                'manufacturer': (row.get('Manufacturer') or row.get('manufacturer', '')).strip(),
-                'image': (row.get('image') or row.get('Image', '')).strip()
-            }
-            if part['product_code']:
-                parts.append(part)
-        return parts
-    except Exception as e:
-        print(f"Error parsing CSV: {e}")
-        return []
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+# -- Parts catalogue on GitHub ------------------------------------------------------
+
+CSV_FIELDS = ["Product Code", "Description", "Category", "Make", "Manufacturer", "image"]
+PART_KEYS = ["product_code", "description", "category", "make", "manufacturer", "image"]
+# Header names accepted for each field; the first is used if the column has to be added.
+FIELD_COLUMNS = {
+    "product_code": ("Product Code", "product_code"),
+    "description": ("Description", "description"),
+    "category": ("Category", "category"),
+    "make": ("Make", "make"),
+    "manufacturer": ("Manufacturer", "manufacturer"),
+    "image": ("image", "Image"),
+}
+EDITABLE_FIELDS = ("description", "category", "make", "manufacturer", "image")
+MAX_CODE_LENGTH = 64           # the portal stores part numbers in a 64-character column
+MAX_FIELD_LENGTH = 256
+
+
+class CatalogueError(Exception):
+    """The catalogue file could not be read safely."""
+
+
+class CatalogueChangeRefused(Exception):
+    """A requested catalogue change cannot be applied."""
+
+    def __init__(self, message, status=400, retry=False):
+        super().__init__(message)
+        self.status = status
+        self.retry = retry
+
+
+def decode_csv_bytes(raw):
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
+def clean_text(value):
+    """Single-line text with no surrounding spaces."""
+    value = "" if value is None else str(value)
+    for char in "\r\n\t":
+        value = value.replace(char, " ")
+    return value.strip()
+
+
+def github_headers():
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def github_contents_url():
+    return f"https://api.github.com/repos/{GITHUB_REPO}/contents/{CSV_FILE_PATH}"
+
 
 def get_github_file_info():
-    """DEBUG VERSION: Get file content and SHA from GitHub API"""
-    print("=== DEBUG: get_github_file_info called ===")
-    
+    """Current catalogue text and its version (sha) from the GitHub API, or (None, None)."""
     if not GITHUB_TOKEN:
-        print("ERROR: No GITHUB_TOKEN provided")
         return None, None
-    
-    print(f"Repository: {GITHUB_REPO}")
-    print(f"File path: {CSV_FILE_PATH}")
-    
     try:
-        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{CSV_FILE_PATH}"
-        print(f"API URL: {api_url}")
-        
-        headers = {
-            'Authorization': f'Bearer {GITHUB_TOKEN}',
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28'
-        }
-        
-        print("Making request to GitHub API...")
-        response = requests.get(api_url, headers=headers, timeout=10)
-        print(f"Response status: {response.status_code}")
-        
-        if response.status_code != 200:
-            print(f"ERROR: GitHub API returned {response.status_code}")
-            print(f"Response text: {response.text}")
+        response = requests.get(github_contents_url(), headers=github_headers(), timeout=15)
+    except requests.RequestException as exc:
+        app.logger.warning("GitHub API request failed: %s", exc)
+        return None, None
+    if response.status_code != 200:
+        app.logger.warning("GitHub API returned %s for %s", response.status_code, CSV_FILE_PATH)
+        return None, None
+    try:
+        data = response.json()
+        content, sha = data.get("content"), data.get("sha")
+        if not content or not sha:
+            app.logger.warning("GitHub API returned no content for %s", CSV_FILE_PATH)
             return None, None
-        
-        response.raise_for_status()
-        
-        file_data = response.json()
-        print(f"File data keys: {file_data.keys()}")
-        print(f"File SHA: {file_data.get('sha', 'NOT FOUND')}")
-        
-        content = base64.b64decode(file_data['content']).decode('utf-8')
-        sha = file_data['sha']
-        
-        print(f"Decoded content length: {len(content)} characters")
-        print(f"First 100 chars: {content[:100]}")
-        
-        return content, sha
-    except Exception as e:
-        print(f"Exception in get_github_file_info: {str(e)}")
-        traceback.print_exc()
+        return decode_csv_bytes(base64.b64decode(content)), sha
+    except (ValueError, TypeError) as exc:
+        app.logger.warning("Could not read the GitHub API response: %s", exc)
         return None, None
 
-def update_github_csv(parts_list, sha, commit_message):
-    """DEBUG VERSION: Update CSV file in GitHub repository"""
-    print("=== DEBUG: update_github_csv called ===")
-    print(f"Parts to write: {len(parts_list)}")
-    print(f"SHA: {sha}")
-    print(f"Commit message: {commit_message}")
-    
-    if not GITHUB_TOKEN:
-        error_msg = "GitHub token not configured"
-        print(f"ERROR: {error_msg}")
-        return False, error_msg
-    
-    try:
-        # Convert parts list to CSV format
-        print("Converting parts to CSV format...")
-        output = io.StringIO()
-        fieldnames = ['Product Code', 'Description', 'Category', 'Make', 'Manufacturer', 'image']
-        writer = csv.DictWriter(output, fieldnames=fieldnames)
-        
-        writer.writeheader()
-        for i, part in enumerate(parts_list):
-            print(f"Writing part {i}: {part['product_code']}")
-            writer.writerow({
-                'Product Code': part.get('product_code', ''),
-                'Description': part.get('description', ''),
-                'Category': part.get('category', ''),
-                'Make': part.get('make', ''),
-                'Manufacturer': part.get('manufacturer', ''),
-                'image': part.get('image', '')
-            })
-        
-        csv_content = output.getvalue()
-        print(f"Generated CSV length: {len(csv_content)} characters")
-        print(f"First 200 chars: {csv_content[:200]}")
-        
-        # Update in GitHub with fixed headers
-        api_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{CSV_FILE_PATH}"
-        print(f"Update API URL: {api_url}")
-        
-        headers = {
-            'Authorization': f'Bearer {GITHUB_TOKEN}',
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-            'Content-Type': 'application/json'
-        }
-        
-        encoded_content = base64.b64encode(csv_content.encode('utf-8')).decode('utf-8')
-        print(f"Encoded content length: {len(encoded_content)}")
-        
-        data = {
-            'message': commit_message,
-            'content': encoded_content,
-            'sha': sha
-        }
-        print(f"Request data keys: {data.keys()}")
-        
-        print("Making PUT request to GitHub...")
-        response = requests.put(api_url, json=data, headers=headers, timeout=30)
-        print(f"PUT response status: {response.status_code}")
-        
-        if response.status_code not in [200, 201]:
-            print(f"ERROR: GitHub PUT returned {response.status_code}")
-            print(f"Response text: {response.text}")
-            return False, f"GitHub API error: {response.status_code} - {response.text}"
-        
-        response.raise_for_status()
-        
-        print("GitHub update successful!")
-        return True, "Successfully updated GitHub repository"
-        
-    except Exception as e:
-        error_msg = f"Exception in update_github_csv: {str(e)}"
-        print(f"ERROR: {error_msg}")
-        traceback.print_exc()
-        return False, error_msg
 
-# ── Email Functions ───────────────────────────────────────────────────────────
+def fetch_csv_from_github():
+    """Public copy of the catalogue. GitHub caches it, so it can be a few minutes old."""
+    url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/{CSV_FILE_PATH}"
+    try:
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        app.logger.warning("Could not fetch the catalogue from GitHub: %s", exc)
+        return None
+    return decode_csv_bytes(response.content)
+
+
+def load_catalogue_text():
+    """Freshest copy available: the API when a token is set (so edits show at once)."""
+    if GITHUB_TOKEN:
+        content, _sha = get_github_file_info()
+        if content is not None:
+            return content
+    return fetch_csv_from_github()
+
+
+def column_map(header):
+    """Which column of the file holds each field this app edits."""
+    mapping = {}
+    for key, names in FIELD_COLUMNS.items():
+        for name in names:
+            if name in header:
+                mapping[key] = name
+                break
+    return mapping
+
+
+def parse_catalogue(csv_content, strict=False):
+    """The file's columns, and its rows as dicts.
+
+    Columns this app does not show (such as the portal's Colour and Installs)
+    are kept in each row's "extra", so saving writes them back unchanged.
+    With strict=True problems raise CatalogueError instead of being skipped;
+    used before writing the file back.
+    """
+    if not csv_content:
+        if strict:
+            raise CatalogueError("The catalogue file on GitHub is empty.")
+        return list(CSV_FIELDS), []
+    csv_content = csv_content.lstrip("\ufeff")
+    try:
+        reader = csv.DictReader(io.StringIO(csv_content))
+        header = list(reader.fieldnames or [])
+        mapping = column_map(header)
+        if strict and "product_code" not in mapping:
+            raise CatalogueError("The catalogue file on GitHub has no 'Product Code' column.")
+        repeated = sorted({name for name in header if name and header.count(name) > 1})
+        if strict and repeated:
+            raise CatalogueError(
+                f"The catalogue file on GitHub has more than one column called '{repeated[0]}', "
+                "so nothing was changed."
+            )
+        known = set(mapping.values())
+        extra_columns = [name for name in header if name not in known]
+        parts = []
+        for row in reader:
+            part = {key: (row.get(mapping[key]) or "").strip() if key in mapping else ""
+                    for key in PART_KEYS}
+            part["extra"] = {name: row.get(name) or "" for name in extra_columns}
+            if part["product_code"]:
+                parts.append(part)
+    except csv.Error as exc:
+        if strict:
+            raise CatalogueError(f"The catalogue file on GitHub could not be read: {exc}")
+        app.logger.warning("Error parsing the catalogue: %s", exc)
+        return list(CSV_FIELDS), []
+    if strict:
+        data_lines = sum(1 for line in csv_content.splitlines()[1:] if line.strip())
+        if len(parts) < data_lines * 0.9:
+            raise CatalogueError(
+                "The catalogue file on GitHub could not be read cleanly, so nothing was changed."
+            )
+    columns = header + [FIELD_COLUMNS[key][0] for key in PART_KEYS if key not in mapping]
+    return columns, parts
+
+
+def parse_csv_content(csv_content, strict=False):
+    """Catalogue rows as dicts (see parse_catalogue)."""
+    return parse_catalogue(csv_content, strict)[1]
+
+
+def serialise_catalogue(parts, columns=None):
+    """CSV text with the file's own columns, so none are lost when saving."""
+    columns = list(columns or CSV_FIELDS)
+    field_for = {name: key for key, name in column_map(columns).items()}
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\r\n")
+    writer.writerow(columns)
+    for part in parts:
+        extra = part.get("extra") or {}
+        writer.writerow([part.get(field_for[name], "") if name in field_for else extra.get(name, "")
+                         for name in columns])
+    return output.getvalue()
+
+
+def put_catalogue(csv_text, sha, commit_message):
+    """Commit the catalogue to GitHub. Returns (status code or None, message)."""
+    payload = {
+        "message": commit_message,
+        "content": base64.b64encode(csv_text.encode("utf-8")).decode("ascii"),
+        "sha": sha,
+    }
+    try:
+        response = requests.put(github_contents_url(), json=payload, headers=github_headers(), timeout=30)
+    except requests.RequestException as exc:
+        app.logger.warning("GitHub update failed: %s", exc)
+        return None, "Could not reach GitHub. Nothing was saved, please try again."
+    if response.status_code in (200, 201):
+        return response.status_code, "Saved."
+    app.logger.warning("GitHub update returned %s: %s", response.status_code, response.text[:300])
+    return response.status_code, f"GitHub refused the change (error {response.status_code}). Nothing was saved."
+
+
+def change_catalogue(apply_change, commit_message, attempts=3):
+    """Load the catalogue, let apply_change(parts) edit the list in place, and commit it.
+
+    If someone else saved the file in the meantime, GitHub answers 409; the
+    change is then re-applied to the newer file. Returns (ok, message, status).
+    """
+    if not GITHUB_TOKEN:
+        return False, "Catalogue editing is not set up: the GITHUB_TOKEN setting is missing.", 503
+    message, status = "The catalogue was being changed by someone else at the same time. Please try again.", 409
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(0.5 * attempt)
+        content, sha = get_github_file_info()
+        if content is None:
+            return False, "Could not load the catalogue from GitHub. Nothing was saved, please try again.", 502
+        try:
+            columns, parts = parse_catalogue(content, strict=True)
+        except CatalogueError as exc:
+            return False, str(exc), 500
+        before = copy.deepcopy(parts)
+        try:
+            apply_change(parts)
+        except CatalogueChangeRefused as exc:
+            if exc.retry and attempt + 1 < attempts:
+                message, status = str(exc), exc.status
+                continue
+            return False, str(exc), exc.status
+        if parts == before:
+            return True, "No changes to save.", 200
+        if not parts or len(parts) < len(before) - 1:
+            return False, "Refusing to save: the catalogue would lose parts unexpectedly.", 500
+        put_status, put_message = put_catalogue(serialise_catalogue(parts, columns), sha, commit_message)
+        if put_status in (200, 201):
+            return True, "Saved.", 200
+        if put_status != 409:
+            return False, put_message, 502
+    return False, message, status
+
+
+def find_part_index(parts, product_code, occurrence=0):
+    """Index of the n-th row with this code (codes are not always unique)."""
+    seen = -1
+    for index, part in enumerate(parts):
+        if part["product_code"] == product_code:
+            seen += 1
+            if seen == occurrence:
+                return index
+    raise CatalogueChangeRefused(
+        f"Part {product_code} is no longer in the catalogue. Reload the page to see the latest version.", 404
+    )
+
+
+def non_negative_int(value, default=0):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number >= 0 else default
+
+
+# -- Email ------------------------------------------------------------------------
 
 def build_html_email(sent_items, back_orders, dispatch, generated_at=None) -> str:
     generated_at = generated_at or datetime.utcnow()
 
-    def esc(s):
-        return s or ""
+    def esc(value):
+        return str(escape(value or ""))
+
+    def order_date(item):
+        order = getattr(item, "order", None)
+        return order.date.strftime("%d %b %Y") if order is not None and order.date else ""
 
     sent_rows = (
         "".join(
@@ -323,17 +528,17 @@ def build_html_email(sent_items, back_orders, dispatch, generated_at=None) -> st
         "".join(
             f"<tr><td>{esc(bo.part_number)}</td>"
             f"<td>{esc(bo.description)}</td>"
-            f"<td style='text-align:right'>{int((bo.quantity or 0) - (bo.quantity_sent or 0))}</td>"
-            f"<td>{bo.order.date.strftime('%d %b %Y')}</td></tr>"
+            f"<td style='text-align:right'>{bo.qty_remaining}</td>"
+            f"<td>{order_date(bo)}</td></tr>"
             for bo in back_orders
-            if (bo.quantity or 0) - (bo.quantity_sent or 0) > 0
+            if bo.qty_remaining > 0
         )
         or "<tr><td colspan='4' style='text-align:center; color:#666'>No items on back order.</td></tr>"
     )
 
-    html = f"""
+    return f"""
     <div style="font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; color:#111; line-height:1.4">
-      <h2 style="margin:0 0 8px 0">Dispatch Note — {dispatch.date.strftime('%d %b %Y')}</h2>
+      <h2 style="margin:0 0 8px 0">Dispatch Note &mdash; {dispatch.date.strftime('%d %b %Y')}</h2>
       <p style="margin:0 0 12px 0"><strong>Engineer:</strong> {esc(dispatch.engineer_email)}<br>
       <strong>Picked by:</strong> {esc(dispatch.picker_name or 'Unknown')}<br>
       <span style="color:#666">Generated at {generated_at.strftime('%d %b %Y %H:%M UTC')}</span></p>
@@ -366,25 +571,24 @@ def build_html_email(sent_items, back_orders, dispatch, generated_at=None) -> st
       <p style="margin-top:16px">Thank you,<br>Servitech Stock System</p>
     </div>
     """
-    return html
 
-def send_dispatch_email(engineer_email: str, dispatch_id: int) -> None:
+
+def send_dispatch_email(engineer_email: str, dispatch_id: int) -> str:
+    """Email the dispatch note. Returns 'sent', 'not_configured' or 'failed'."""
     if not app.config["MAIL_PASSWORD"]:
-        print("Warning: Email not configured")
-        return
-    
-    dispatch = DispatchNote.query.get(dispatch_id)
-    if not dispatch:
-        return
+        app.logger.warning("Dispatch email not sent: MAIL_PASSWORD is not set")
+        return "not_configured"
 
-    sent_items = DispatchItem.query.filter_by(dispatch_note_id=dispatch_id).all()
+    dispatch = db.session.get(DispatchNote, dispatch_id)
+    if not dispatch:
+        return "failed"
+
+    sent_items = DispatchItem.query.filter_by(dispatch_note_id=dispatch_id).order_by(DispatchItem.id.asc()).all()
     back_orders = get_back_orders(engineer_email)
 
     subject = f"Dispatch Note - {dispatch.date.strftime('%d %b %Y')}"
-    
-    lines = []
-    lines.append("Hello,\n")
-    lines.append("Your dispatch has been processed.")
+
+    lines = ["Hello,\n", "Your dispatch has been processed."]
     if dispatch.picker_name:
         lines.append(f"Picker: {dispatch.picker_name}")
     lines.append("")
@@ -399,9 +603,8 @@ def send_dispatch_email(engineer_email: str, dispatch_id: int) -> None:
     if back_orders:
         lines.append("\nItems Still on Back Order:")
         for bo in back_orders:
-            remaining = (bo.quantity or 0) - (bo.quantity_sent or 0)
-            if remaining > 0:
-                lines.append(f"- {bo.part_number} ({bo.description or ''}): {remaining}")
+            if bo.qty_remaining > 0:
+                lines.append(f"- {bo.part_number} ({bo.description or ''}): {bo.qty_remaining}")
 
     lines.append("\nThank you,\nServitech Stock System")
 
@@ -409,465 +612,419 @@ def send_dispatch_email(engineer_email: str, dispatch_id: int) -> None:
         msg = Message(subject=subject, recipients=[engineer_email], body="\n".join(lines))
         msg.html = build_html_email(sent_items, back_orders, dispatch)
         mail.send(msg)
-    except Exception as e:
-        print(f"Error sending email: {e}")
+    except Exception as exc:
+        app.logger.warning("Error sending dispatch email: %s", exc)
+        return "failed"
+    return "sent"
 
-# ── Main Routes ───────────────────────────────────────────────────────────────
+
+# -- Home ---------------------------------------------------------------------------
 
 @app.route("/")
 def home():
-    return render_template("home.html")
+    try:
+        db.session.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception as exc:
+        db.session.rollback()
+        app.logger.warning("Database check failed: %s", exc)
+        db_ok = False
+    return render_template(
+        "home.html",
+        db_ok=db_ok,
+        mail_ok=bool(app.config["MAIL_PASSWORD"]),
+        github_ok=bool(GITHUB_TOKEN),
+    )
 
-# ── Parts Order Management Routes ─────────────────────────────────────────────
 
-@app.route('/admin/parts_orders_list')
+# -- Outstanding orders ---------------------------------------------------------------
+
+@app.route("/admin/parts_orders_list")
 def parts_orders_list():
-    outstanding_data = (
-        db.session.query(
-            PartsOrder.email,
-            func.coalesce(func.sum(PartsOrderItem.quantity - PartsOrderItem.quantity_sent), 0).label("outstanding_total")
-        )
-        .join(PartsOrderItem)
-        .group_by(PartsOrder.email)
-        .order_by(func.coalesce(func.sum(PartsOrderItem.quantity - PartsOrderItem.quantity_sent), 0).desc())
+    remaining = remaining_expr()
+    outstanding_total = func.sum(case((remaining > 0, remaining), else_=0))
+    engineer = func.lower(PartsOrder.email)
+    rows = (
+        db.session.query(engineer.label("email"), outstanding_total.label("outstanding_total"))
+        .join(PartsOrderItem, PartsOrderItem.order_id == PartsOrder.id)
+        .group_by(engineer)
+        .order_by(outstanding_total.desc(), engineer.asc())
         .all()
     )
-    return render_template('parts_orders_list.html', data=outstanding_data)
+    outstanding = [row for row in rows if (row.outstanding_total or 0) > 0]
+    clear = [row for row in rows if not row.outstanding_total]
+    return render_template("parts_orders_list.html", outstanding=outstanding, clear=clear)
+
+
+def render_order_detail(email, status=200, form_state=None):
+    outstanding_items = get_outstanding_items(email)
+    back_orders = get_back_orders(email)
+    history = DispatchNote.query.filter(func.lower(DispatchNote.engineer_email) == email_key(email))
+    dispatch_total = history.count()
+    engineer_dispatches = (
+        history.options(selectinload(DispatchNote.items))
+        .order_by(DispatchNote.date.desc(), DispatchNote.id.desc())
+        .limit(DETAIL_HISTORY_LIMIT)
+        .all()
+    )
+    return render_template(
+        "parts_order_detail.html",
+        email=email,
+        outstanding_items=outstanding_items,
+        back_orders=back_orders,
+        engineer_dispatches=engineer_dispatches,
+        dispatch_total=dispatch_total,
+        history_limit=DETAIL_HISTORY_LIMIT,
+        pickers=PICKERS,
+        form_state=form_state or {},
+    ), status
+
+
+def record_dispatch(email):
+    picker_choice = request.form.get("picker_name", "").strip()
+    custom_picker = " ".join(request.form.get("custom_picker_name", "").split())
+    picker = (custom_picker if picker_choice == "other" else picker_choice)[:100]
+
+    shown_ids = []
+    for key in request.form:
+        if key.startswith("send_"):
+            try:
+                shown_ids.append(int(key[len("send_"):]))
+            except ValueError:
+                continue
+
+    form_state = {
+        "send": {item_id: request.form.get(f"send_{item_id}", "") for item_id in shown_ids},
+        "flags": {item_id: request.form.get(f"back_order_{item_id}") == "on" for item_id in shown_ids},
+        "picker": picker_choice,
+        "custom_picker": custom_picker,
+    }
+
+    if not picker:
+        flash("Please select or enter a picker name.", "error")
+        return render_order_detail(email, 400, form_state)
+
+    items_by_id = {item.id: item for item in get_outstanding_items(email, lock=True)}
+    problems, dispatch_lines, flag_changes = [], [], []
+
+    for item_id in shown_ids:
+        raw = form_state["send"][item_id]
+        qty = parse_quantity(raw)
+        item = items_by_id.get(item_id)
+
+        if item is None:
+            if qty != 0:
+                gone = db.session.get(PartsOrderItem, item_id)
+                label = gone.part_number if gone is not None else "One of the items"
+                problems.append(f"{label} is no longer outstanding: it was sent or cancelled after this page was opened.")
+                form_state["send"].pop(item_id, None)
+            continue
+        if qty is None:
+            problems.append(f"{item.part_number}: \"{raw}\" is not a whole number.")
+            continue
+        sent_before = request.form.get(f"sent_before_{item_id}")
+        if qty > 0 and sent_before is not None and sent_before.strip() != str(item.quantity_sent or 0):
+            problems.append(
+                f"{item.part_number} was dispatched by someone else after this page was opened "
+                f"({item.qty_remaining} now left to send). Please check it and submit again."
+            )
+            form_state["send"][item_id] = "0"
+            continue
+        if qty > item.qty_remaining:
+            problems.append(f"{item.part_number}: only {item.qty_remaining} left to send, but {qty} was entered.")
+            continue
+        if qty > 0:
+            dispatch_lines.append((item, qty))
+        wanted_flag = form_state["flags"][item_id]
+        if bool(item.back_order) != wanted_flag:
+            flag_changes.append((item, wanted_flag))
+
+    if problems:
+        db.session.rollback()
+        flash("Nothing was dispatched. Please correct the following and submit again:", "error")
+        for problem in problems[:8]:
+            flash(problem, "error")
+        return render_order_detail(email, 400, form_state)
+
+    if not dispatch_lines and not flag_changes:
+        db.session.rollback()
+        flash("No items were dispatched and no changes were made.", "warning")
+        return redirect(url_for("parts_order_detail", email=email))
+
+    engineer = email_key(email)
+    dispatch = None
+    if dispatch_lines:
+        dispatch = DispatchNote(engineer_email=engineer, picker_name=picker)
+        db.session.add(dispatch)
+        for item, qty in dispatch_lines:
+            dispatch.items.append(DispatchItem(
+                part_number=item.part_number,
+                description=item.description,
+                quantity_sent=qty,
+            ))
+            item.quantity_sent = (item.quantity_sent or 0) + qty
+    for item, wanted_flag in flag_changes:
+        item.back_order = wanted_flag
+    db.session.commit()
+
+    if dispatch is not None:
+        done = f"Dispatch recorded successfully. Picked by: {picker}."
+        email_result = send_dispatch_email(engineer, dispatch.id)
+        if email_result == "sent":
+            flash(f"{done} The dispatch note was emailed to {engineer}.", "success")
+        elif email_result == "not_configured":
+            flash(f"{done} Email is not set up, so no dispatch note was emailed.", "warning")
+        else:
+            flash(f"{done} The dispatch note email could not be sent.", "warning")
+    if flag_changes:
+        flash("Back order flags updated.", "info")
+    return redirect(url_for("parts_order_detail", email=email))
+
 
 @app.route("/admin/parts_order_detail/<email>", methods=["GET", "POST"])
 def parts_order_detail(email):
-    outstanding_items = get_outstanding_items(email)
-    back_orders = get_back_orders(email)
-    engineer_dispatches = (
-        db.session.query(DispatchNote)
-        .filter(DispatchNote.engineer_email == email)
-        .order_by(DispatchNote.date.desc())
-        .all()
-    )
-
     if request.method == "POST":
-        picker_name = request.form.get("picker_name", "").strip()
-        custom_picker_name = request.form.get("custom_picker_name", "").strip()
-        
-        if picker_name == "other" and custom_picker_name:
-            final_picker_name = custom_picker_name
-        elif picker_name and picker_name != "other":
-            final_picker_name = picker_name
-        else:
-            flash("Please select or enter a picker name.", "error")
-            return render_template("parts_order_detail.html", email=email, outstanding_items=outstanding_items, back_orders=back_orders, engineer_dispatches=engineer_dispatches)
+        return record_dispatch(email)
+    return render_order_detail(email)
 
-        dispatch = None
-        dispatch_created = False
-        flags_changed = False
 
-        for item in outstanding_items:
-            to_send = int(request.form.get(f"send_{item.id}", 0) or 0)
-            max_send = getattr(item, "qty_remaining", item.quantity - (item.quantity_sent or 0))
-
-            if 0 < to_send <= max_send:
-                if dispatch is None:
-                    dispatch = DispatchNote(engineer_email=email, picker_name=final_picker_name)
-                    db.session.add(dispatch)
-
-                db.session.add(DispatchItem(
-                    dispatch_note=dispatch,
-                    part_number=item.part_number,
-                    description=item.description,
-                    quantity_sent=to_send,
-                ))
-                item.quantity_sent = (item.quantity_sent or 0) + to_send
-                dispatch_created = True
-
-            desired_flag = (request.form.get(f"back_order_{item.id}") == "on")
-            if getattr(item, "back_order", False) != desired_flag:
-                item.back_order = desired_flag
-                flags_changed = True
-
-            db.session.add(item)
-
-        if dispatch_created:
-            db.session.commit()
-            flash(f"Dispatch recorded successfully. Picked by: {final_picker_name}", "success")
-            send_dispatch_email(email, dispatch.id)
-        elif flags_changed:
-            db.session.commit()
-            flash("Back order flags updated.", "info")
-        else:
-            db.session.rollback()
-            flash("No items were dispatched and no changes were made.", "warning")
-
-        return redirect(url_for("parts_order_detail", email=email))
-
-    return render_template("parts_order_detail.html", email=email, outstanding_items=outstanding_items, back_orders=back_orders, engineer_dispatches=engineer_dispatches)
-
-@app.route('/admin/cancel_order_item/<int:item_id>', methods=['POST'])
+@app.route("/admin/cancel_order_item/<int:item_id>", methods=["POST"])
 def cancel_order_item(item_id: int):
-    item = PartsOrderItem.query.get_or_404(item_id)
-    engineer_email = item.order.email if item.order else request.form.get('email', '')
-    part_num = item.part_number
-    parent_order = item.order
+    form_email = request.form.get("email", "").strip()
+    item = db.session.get(PartsOrderItem, item_id)
+    if item is None:
+        flash("That item had already been removed from the order.", "info")
+        if form_email:
+            return redirect(url_for("parts_order_detail", email=form_email))
+        return redirect(url_for("parts_orders_list"))
+
+    order = item.order
+    engineer_email = form_email or (order.email if order is not None else "")
+    part_number = item.part_number
 
     db.session.delete(item)
     db.session.flush()
-
-    if parent_order and len(parent_order.items) == 0:
-        db.session.delete(parent_order)
-
+    if order is not None and PartsOrderItem.query.filter_by(order_id=order.id).count() == 0:
+        db.session.delete(order)
     db.session.commit()
-    flash(f"Removed item {part_num} from the order.", "success")
-    return redirect(url_for('parts_order_detail', email=engineer_email))
 
-# ── Dispatch History Routes ───────────────────────────────────────────────────
+    flash(f"Removed item {part_number} from the order.", "success")
+    if engineer_email:
+        return redirect(url_for("parts_order_detail", email=engineer_email))
+    return redirect(url_for("parts_orders_list"))
+
+
+# -- Dispatch history --------------------------------------------------------------
 
 @app.route("/admin/dispatched_orders")
 def dispatched_orders():
-    dispatches = db.session.query(DispatchNote).order_by(DispatchNote.date.desc()).all()
-    return render_template("dispatched_orders.html", dispatches=dispatches)
+    engineer = email_key(request.args.get("engineer"))
+    page = request.args.get("page", 1, type=int) or 1
+
+    query = DispatchNote.query
+    if engineer:
+        query = query.filter(func.lower(DispatchNote.engineer_email) == engineer)
+    total = query.count()
+    pages = max(1, math.ceil(total / DISPATCH_PAGE_SIZE))
+    page = min(max(page, 1), pages)
+    dispatches = (
+        query.options(selectinload(DispatchNote.items))
+        .order_by(DispatchNote.date.desc(), DispatchNote.id.desc())
+        .offset((page - 1) * DISPATCH_PAGE_SIZE)
+        .limit(DISPATCH_PAGE_SIZE)
+        .all()
+    )
+    return render_template(
+        "dispatched_orders.html",
+        dispatches=dispatches,
+        engineer=engineer,
+        page=page,
+        pages=pages,
+        total=total,
+    )
+
 
 @app.route("/admin/dispatch_note/<int:dispatch_id>")
 def view_dispatch_note(dispatch_id: int):
-    dispatch = DispatchNote.query.get_or_404(dispatch_id)
-    sent_items = DispatchItem.query.filter_by(dispatch_note_id=dispatch_id).all()
+    dispatch = db.session.get(DispatchNote, dispatch_id)
+    if dispatch is None:
+        abort(404)
+    sent_items = DispatchItem.query.filter_by(dispatch_note_id=dispatch_id).order_by(DispatchItem.id.asc()).all()
     back_orders = get_back_orders(dispatch.engineer_email)
-    return render_template("dispatch_note.html", dispatch=dispatch, sent_items=sent_items, back_orders=back_orders)
+    return render_template(
+        "dispatch_note.html",
+        dispatch=dispatch,
+        sent_items=sent_items,
+        back_orders=back_orders,
+        generated_at=datetime.utcnow(),
+        auto_print=request.args.get("print") == "1",
+    )
 
-# ── Catalogue Management Routes (Debug Version) ──────────────────────────────
+
+# -- Catalogue manager ------------------------------------------------------------
+
+def render_catalogue(add_values=None, status=200):
+    search_query = request.args.get("search", "").strip()
+    category_filter = request.args.get("category", "").strip()
+
+    csv_content = load_catalogue_text()
+    if csv_content is None:
+        flash("Could not load the catalogue from GitHub. Please try again in a minute.", "error")
+        all_parts = []
+    else:
+        all_parts = parse_csv_content(csv_content)
+
+    # Codes are not always unique, so each row also carries which copy it is.
+    seen = {}
+    for part in all_parts:
+        part["occurrence"] = seen.get(part["product_code"], 0)
+        seen[part["product_code"]] = part["occurrence"] + 1
+
+    parts = all_parts
+    if search_query:
+        needle = search_query.lower()
+        parts = [
+            p for p in parts
+            if needle in p["product_code"].lower()
+            or needle in p["description"].lower()
+            or needle in p["make"].lower()
+            or needle in p["manufacturer"].lower()
+        ]
+    if category_filter:
+        parts = [p for p in parts if p["category"].lower() == category_filter.lower()]
+
+    categories = sorted({p["category"] for p in all_parts if p["category"]}, key=str.lower)
+    return render_template(
+        "catalogue_manager.html",
+        parts=parts,
+        total_parts=len(all_parts),
+        categories=categories,
+        search_query=search_query,
+        category_filter=category_filter,
+        can_edit=bool(GITHUB_TOKEN),
+        add_values=add_values or {},
+        max_code_length=MAX_CODE_LENGTH,
+        max_field_length=MAX_FIELD_LENGTH,
+    ), status
+
 
 @app.route("/admin/catalogue")
 def catalogue_manager():
-    try:
-        search_query = request.args.get('search', '').strip()
-        category_filter = request.args.get('category', '').strip()
-        
-        csv_content = fetch_csv_from_github()
-        if csv_content is None:
-            flash("Could not load CSV from GitHub. Check your connection.", "error")
-            return render_template("catalogue_manager.html", parts=[], categories=[], search_query=search_query, category_filter=category_filter)
-        
-        all_parts = parse_csv_content(csv_content)
-        
-        parts = all_parts
-        if search_query:
-            search_lower = search_query.lower()
-            parts = [p for p in parts if (
-                search_lower in p['product_code'].lower() or
-                search_lower in p.get('description', '').lower() or
-                search_lower in p.get('make', '').lower() or
-                search_lower in p.get('manufacturer', '').lower()
-            )]
-        
-        if category_filter:
-            parts = [p for p in parts if category_filter.lower() in p.get('category', '').lower()]
-        
-        categories = list(set(p.get('category', '') for p in all_parts if p.get('category', '')))
-        categories.sort()
-        
-        return render_template("catalogue_manager.html", parts=parts, categories=categories, search_query=search_query, category_filter=category_filter)
-                             
-    except Exception as e:
-        flash(f"Error loading catalogue: {str(e)}", "error")
-        return render_template("catalogue_manager.html", parts=[], categories=[], search_query="", category_filter="")
+    return render_catalogue()
+
 
 @app.route("/admin/catalogue/part", methods=["POST"])
 def add_part():
-    try:
-        product_code = request.form.get('product_code', '').strip()
-        if not product_code:
-            flash("Product code is required", "error")
-            return redirect(url_for('catalogue_manager'))
-        
-        csv_content, sha = get_github_file_info()
-        if csv_content is None:
-            flash("Could not access GitHub API. Check your token configuration.", "error")
-            return redirect(url_for('catalogue_manager'))
-        
-        parts = parse_csv_content(csv_content)
-        
-        if any(p['product_code'] == product_code for p in parts):
-            flash(f"Part {product_code} already exists", "error")
-            return redirect(url_for('catalogue_manager'))
-        
-        new_part = {
-            'product_code': product_code,
-            'description': request.form.get('description', '').strip(),
-            'category': request.form.get('category', '').strip(),
-            'make': request.form.get('make', '').strip(),
-            'manufacturer': request.form.get('manufacturer', '').strip(),
-            'image': request.form.get('image', '').strip()
-        }
-        parts.append(new_part)
-        parts.sort(key=lambda x: x['product_code'])
-        
-        success, message = update_github_csv(parts, sha, f"Add new part: {product_code}")
-        
-        if success:
-            flash(f"Successfully added part: {product_code}", "success")
-        else:
-            flash(f"Failed to add part: {message}", "error")
-            
-    except Exception as e:
-        flash(f"Error adding part: {str(e)}", "error")
-    
-    return redirect(url_for('catalogue_manager'))
+    new_part = {key: clean_text(request.form.get(key, "")) for key in PART_KEYS}
+    code = new_part["product_code"]
+
+    problem = None
+    if not code:
+        problem = "Product code is required."
+    elif len(code) > MAX_CODE_LENGTH:
+        problem = f"Product code is too long (maximum {MAX_CODE_LENGTH} characters)."
+    elif any(len(value) > MAX_FIELD_LENGTH for value in new_part.values()):
+        problem = f"Each field can be at most {MAX_FIELD_LENGTH} characters."
+    if problem:
+        flash(problem, "error")
+        return render_catalogue(add_values=new_part, status=400)
+
+    def apply(parts):
+        for part in parts:
+            if part["product_code"].lower() == code.lower():
+                raise CatalogueChangeRefused(f"Part {part['product_code']} already exists.", 409)
+        parts.append(dict(new_part))
+        parts.sort(key=lambda p: p["product_code"])
+
+    ok, message, status = change_catalogue(apply, f"Add new part: {code}")
+    if not ok:
+        flash(f"Could not add part {code}: {message}", "error")
+        return render_catalogue(add_values=new_part, status=status)
+    flash(f"Successfully added part: {code}. The ordering portal shows it after its next update (usually a few minutes).", "success")
+    return redirect(url_for("catalogue_manager"))
+
 
 @app.route("/admin/catalogue/part/<path:product_code>", methods=["PUT", "DELETE"])
 def update_or_delete_part(product_code):
-    """FIXED VERSION: Handle special characters in product codes"""
-    # Decode URL-encoded product code
-    product_code = unquote(product_code)
-    print(f"=== DEBUG: Received {request.method} request for product_code: '{product_code}' ===")
-    
-    try:
-        # Log request details
-        print(f"Request method: {request.method}")
-        print(f"Decoded product code: '{product_code}'")
-        
-        if request.method == "PUT":
-            print(f"Request JSON: {request.get_json()}")
-        
-        # Check GitHub token
-        print(f"GITHUB_TOKEN set: {bool(GITHUB_TOKEN)}")
-        
-        # Get current CSV from GitHub API
-        print("Attempting to fetch CSV from GitHub...")
-        csv_content, sha = get_github_file_info()
-        print(f"CSV content received: {bool(csv_content)}")
-        print(f"SHA received: {sha[:8] if sha else None}...")
-        
-        if csv_content is None:
-            error_msg = "Could not access GitHub API. Check your GITHUB_TOKEN."
-            print(f"ERROR: {error_msg}")
-            return jsonify({"success": False, "message": error_msg})
-        
-        # Parse existing parts
-        print("Parsing CSV content...")
-        parts = parse_csv_content(csv_content)
-        print(f"Parts parsed: {len(parts)} parts found")
-        
-        # Find the part to update/delete
-        print(f"Looking for part with product_code: '{product_code}'")
-        part_index = None
-        for i, part in enumerate(parts):
-            if part['product_code'] == product_code:
-                part_index = i
-                print(f"Found matching part at index {i}")
-                break
-        
-        if part_index is None:
-            error_msg = f"Part '{product_code}' not found in {len(parts)} parts"
-            print(f"ERROR: {error_msg}")
-            return jsonify({"success": False, "message": error_msg})
-        
-        print(f"Found part at index {part_index}: {parts[part_index]}")
-        
-        if request.method == "DELETE":
-            print("Processing DELETE request...")
-            deleted_part = parts.pop(part_index)
-            commit_message = f"Delete part: {product_code}"
-            print(f"Deleted part: {deleted_part}")
-            
-        elif request.method == "PUT":
-            print("Processing PUT request...")
-            data = request.get_json()
-            if not data:
-                error_msg = "No JSON data provided in PUT request"
-                print(f"ERROR: {error_msg}")
-                return jsonify({"success": False, "message": error_msg})
-                
-            print(f"Update data received: {data}")
-            part = parts[part_index]
-            print(f"Original part: {part}")
-            
-            # Update only the provided fields
-            if 'description' in data:
-                old_val = part['description']
-                part['description'] = str(data['description']).strip()
-                print(f"Updated description: '{old_val}' -> '{part['description']}'")
-            if 'category' in data:
-                old_val = part['category']
-                part['category'] = str(data['category']).strip()
-                print(f"Updated category: '{old_val}' -> '{part['category']}'")
-            if 'make' in data:
-                old_val = part['make']
-                part['make'] = str(data['make']).strip()
-                print(f"Updated make: '{old_val}' -> '{part['make']}'")
-            if 'manufacturer' in data:
-                old_val = part['manufacturer']
-                part['manufacturer'] = str(data['manufacturer']).strip()
-                print(f"Updated manufacturer: '{old_val}' -> '{part['manufacturer']}'")
-            if 'image' in data:
-                old_val = part['image']
-                part['image'] = str(data['image']).strip()
-                print(f"Updated image: '{old_val}' -> '{part['image']}'")
-            
-            commit_message = f"Update part: {product_code}"
-            print(f"Updated part: {part}")
-        
-        # Update GitHub
-        print(f"Attempting to update GitHub with commit message: '{commit_message}'")
-        print(f"Total parts to write: {len(parts)}")
-        
-        success, message = update_github_csv(parts, sha, commit_message)
-        print(f"GitHub update result - Success: {success}, Message: '{message}'")
-        
-        return jsonify({"success": success, "message": message})
-        
-    except Exception as e:
-        error_msg = f"Exception in update_or_delete_part: {str(e)}"
-        print(f"ERROR: {error_msg}")
-        print("Full traceback:")
-        traceback.print_exc()
-        return jsonify({"success": False, "message": error_msg})
-        
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify(success=False, message="Unexpected request."), 400
+    # The page also sends the code in the body, which avoids any URL-encoding issues.
+    code = clean_text(data.get("product_code") or product_code)
+    occurrence = non_negative_int(data.get("occurrence"), 0)
+
+    if request.method == "DELETE":
+        expected_description = data.get("description")
+
+        def apply_delete(parts):
+            index = find_part_index(parts, code, occurrence)
+            if expected_description is not None and clean_text(parts[index]["description"]) != clean_text(expected_description):
+                raise CatalogueChangeRefused(
+                    f"Part {code} was changed by someone else after this page was loaded. "
+                    "Reload the page and try again.", 409, retry=True)
+            parts.pop(index)
+
+        ok, message, status = change_catalogue(apply_delete, f"Delete part: {code}")
+        return jsonify(success=ok, message=f"Deleted part {code}." if ok else message), status
+
+    # PUT: {"field": ..., "value": ..., "original": ...}; older pages send {"description": "..."}
+    expected = {}
+    if "field" in data:
+        field = data.get("field")
+        if field not in EDITABLE_FIELDS:
+            return jsonify(success=False, message="That field cannot be edited."), 400
+        updates = {field: data.get("value", "")}
+        if "original" in data:
+            expected[field] = data.get("original")
+    else:
+        updates = {key: value for key, value in data.items() if key in EDITABLE_FIELDS}
+    if not updates:
+        return jsonify(success=False, message="Nothing to update."), 400
+
+    cleaned = {field: clean_text(value) for field, value in updates.items()}
+    for field, value in cleaned.items():
+        if len(value) > MAX_FIELD_LENGTH:
+            return jsonify(success=False, message=f"{field.title()} can be at most {MAX_FIELD_LENGTH} characters."), 400
+
+    def apply_update(parts):
+        part = parts[find_part_index(parts, code, occurrence)]
+        for field, original in expected.items():
+            # Both sides cleaned alike: stored values can hold a tab (2SI/AB1/295 does).
+            if clean_text(part.get(field, "")) != clean_text(original):
+                raise CatalogueChangeRefused(
+                    f"The {field} of {code} was changed by someone else after this page was loaded. "
+                    "Reload the page to see the latest version.", 409, retry=True)
+        part.update(cleaned)
+
+    ok, message, status = change_catalogue(apply_update, f"Update part: {code}")
+    if ok and message == "Saved.":
+        message = f"Saved {code}."
+    return jsonify(success=ok, message=message, value=next(iter(cleaned.values()))), status
+
+
 @app.route("/admin/catalogue/export")
 def export_catalogue():
-    try:
-        csv_content = fetch_csv_from_github()
-        if csv_content is None:
-            flash("Could not access GitHub CSV", "error")
-            return redirect(url_for('catalogue_manager'))
-        
-        return Response(
-            csv_content,
-            mimetype='text/csv',
-            headers={'Content-Disposition': 'attachment; filename=parts_catalogue.csv'}
-        )
-    except Exception as e:
-        flash(f"Export failed: {str(e)}", "error")
-        return redirect(url_for('catalogue_manager'))
-
-@app.route("/admin/catalogue/debug_test")
-def debug_test():
-    """Test route to check GitHub connectivity"""
-    print("=== DEBUG TEST ROUTE ===")
-    
-    # Test 1: Check environment variables
-    print(f"GITHUB_TOKEN set: {bool(GITHUB_TOKEN)}")
-    print(f"GITHUB_REPO: {GITHUB_REPO}")
-    print(f"CSV_FILE_PATH: {CSV_FILE_PATH}")
-    
-    # Test 2: Try to fetch CSV
-    print("Testing CSV fetch...")
-    csv_content = fetch_csv_from_github()
-    print(f"Public CSV fetch success: {bool(csv_content)}")
-    
-    # Test 3: Try GitHub API
-    print("Testing GitHub API...")
-    api_content, sha = get_github_file_info()
-    print(f"API fetch success: {bool(api_content and sha)}")
-    
-    # Test 4: Parse parts
-    parts = []
-    if csv_content:
-        parts = parse_csv_content(csv_content)
-        print(f"Parsed {len(parts)} parts")
-        if parts:
-            print(f"First part: {parts[0]}")
-    
-    return f"""
-    <div style="font-family: system-ui; padding: 40px; max-width: 700px; margin: 0 auto;">
-        <h2>Debug Test Results</h2>
-        <div style="background: #f8f9fa; padding: 20px; border-radius: 8px; margin: 20px 0;">
-            <h4>Configuration:</h4>
-            <ul>
-                <li><strong>GITHUB_TOKEN:</strong> {'✅ Set (' + str(len(GITHUB_TOKEN)) + ' chars)' if GITHUB_TOKEN else '❌ Not set'}</li>
-                <li><strong>GITHUB_REPO:</strong> {GITHUB_REPO}</li>
-                <li><strong>CSV_FILE_PATH:</strong> {CSV_FILE_PATH}</li>
-            </ul>
-        </div>
-        
-        <div style="background: #f8f9fa; padding: 20px; border-radius: 8px; margin: 20px 0;">
-            <h4>Connectivity Tests:</h4>
-            <ul>
-                <li><strong>Public CSV fetch:</strong> {'✅ Success' if csv_content else '❌ Failed'}</li>
-                <li><strong>GitHub API fetch:</strong> {'✅ Success' if api_content and sha else '❌ Failed'}</li>
-                <li><strong>Parts parsed:</strong> {len(parts) if parts else 0}</li>
-            </ul>
-        </div>
-        
-        {f'<div style="background: #f8f9fa; padding: 20px; border-radius: 8px; margin: 20px 0;"><h4>Sample Data:</h4><pre>{str(parts[0]) if parts else "No parts found"}</pre></div>' if parts else ''}
-        
-        <p><a href="/admin/catalogue">← Back to Catalogue</a></p>
-    </div>
-    """
+    csv_content = load_catalogue_text()
+    if csv_content is None:
+        flash("Could not load the catalogue from GitHub, so nothing was exported.", "error")
+        return redirect(url_for("catalogue_manager"))
+    # The byte-order mark makes Excel read the file as UTF-8.
+    return Response(
+        "﻿" + csv_content.lstrip("﻿"),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=parts_catalogue.csv"},
+    )
 
 
-# Add this test route to your app.py to debug edit/delete
-
-@app.route("/admin/catalogue/test_edit", methods=["GET", "POST"])
-def test_edit():
-    """Simple test route to debug edit functionality"""
-    if request.method == "POST":
-        product_code = request.form.get('product_code')
-        field_name = request.form.get('field_name') 
-        new_value = request.form.get('new_value')
-        
-        print(f"=== TEST EDIT FORM DATA ===")
-        print(f"Product Code: '{product_code}'")
-        print(f"Field Name: '{field_name}'")
-        print(f"New Value: '{new_value}'")
-        
-        # Try the same logic as the real edit
-        csv_content, sha = get_github_file_info()
-        if csv_content:
-            parts = parse_csv_content(csv_content)
-            print(f"Found {len(parts)} parts")
-            
-            # Find the part
-            part_index = None
-            for i, part in enumerate(parts):
-                if part['product_code'] == product_code:
-                    part_index = i
-                    break
-            
-            if part_index is not None:
-                print(f"Found part at index {part_index}")
-                parts[part_index][field_name] = new_value
-                success, message = update_github_csv(parts, sha, f"Test update: {product_code}")
-                return f"<h2>Update Result</h2><p>Success: {success}</p><p>Message: {message}</p><p><a href='/admin/catalogue/test_edit'>Try Again</a></p>"
-            else:
-                return f"<h2>Error</h2><p>Part '{product_code}' not found</p><p><a href='/admin/catalogue/test_edit'>Try Again</a></p>"
-        else:
-            return "<h2>Error</h2><p>Could not fetch CSV</p><p><a href='/admin/catalogue/test_edit'>Try Again</a></p>"
-    
-    # GET request - show test form
-    return """
-    <div style="font-family: system-ui; padding: 40px; max-width: 600px; margin: 0 auto;">
-        <h2>Test Edit Functionality</h2>
-        <form method="post">
-            <div style="margin-bottom: 15px;">
-                <label>Product Code:</label><br>
-                <input name="product_code" value="01-11-300" style="width: 100%; padding: 8px;" placeholder="e.g. 01-11-300">
-            </div>
-            <div style="margin-bottom: 15px;">
-                <label>Field to Update:</label><br>
-                <select name="field_name" style="width: 100%; padding: 8px;">
-                    <option value="description">Description</option>
-                    <option value="category">Category</option>
-                    <option value="make">Make</option>
-                    <option value="manufacturer">Manufacturer</option>
-                    <option value="image">Image</option>
-                </select>
-            </div>
-            <div style="margin-bottom: 15px;">
-                <label>New Value:</label><br>
-                <input name="new_value" style="width: 100%; padding: 8px;" placeholder="Enter new value">
-            </div>
-            <button type="submit" style="background: #007bff; color: white; padding: 10px 20px; border: none; border-radius: 4px;">Test Update</button>
-        </form>
-        <p><a href="/admin/catalogue">← Back to Catalogue</a></p>
-    </div>
-    """
-
-# ── Legacy Routes ─────────────────────────────────────────────────────────────
+# -- Legacy routes ------------------------------------------------------------------
 
 @app.route("/admin/hidden-parts")
 def hidden_parts_redirect():
     flash("The hidden parts feature has been upgraded to a full catalogue manager!", "info")
-    return redirect(url_for('catalogue_manager'))
+    return redirect(url_for("catalogue_manager"))
 
-# ── Application Initialization ────────────────────────────────────────────────
+
+# -- Application initialisation -------------------------------------------------------
 
 if __name__ == "__main__":
     with app.app_context():

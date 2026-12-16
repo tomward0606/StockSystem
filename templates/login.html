@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Sign in - Servitech Stock System{% endblock %}
+{% block page_title %}Servitech Stock System{% endblock %}
+{% block page_subtitle %}<p class="page-subtitle">Please sign in to continue.</p>{% endblock %}
+
+{% block content %}
+<div class="login-card">
+  <form method="post" action="{{ url_for('login') }}">
+    <input type="hidden" name="next" value="{{ next_url }}">
+    <label for="password" class="form-label">Password</label>
+    <input type="password" id="password" name="password" class="form-control" autocomplete="current-password" required autofocus>
+    <button type="submit" class="btn btn-primary w-100 mt-3">Sign in</button>
+  </form>
+</div>
+{% endblock %}
